@@ -2,9 +2,9 @@
 // Help texts ("i" button on every page), help list per category, and one-call home screen data per category.
 // Plain text in English: the app (or Abdul Wahab) shows it in the customer's language.
 module.exports = function register(app, core) {
-  const { AI_TOOLS, CATEGORIES, auth, buildContext, calcRate, db, httpError, planActive, wrap } = core;
+  const { AI_TOOLS, CATEGORIES, auth, buildContext, calcRate, db, getPrice, httpError, planActive, wrap } = core;
 
-  const slab = `Rs ${calcRate(1)} per camera for 1-2 cameras, Rs ${calcRate(3)} for 3-5, Rs ${calcRate(6)} for 6-9, Rs ${calcRate(10)} for 10 or more. Yearly plans give 1 month free.`;
+  const slab = `Rs ${calcRate(1)} per camera for 1-2 cameras, Rs ${calcRate(3)} for 3-5, Rs ${calcRate(6)} for 6-9, Rs ${calcRate(10)} for 10 or more. Adding a camera never lowers the total (5 cameras Rs ${getPrice(5).monthly}, 9 cameras Rs ${getPrice(9).monthly} a month). Yearly plans give 1 month free.`;
 
   const PAGES = [
     { id: 1, key: 'language', title: 'Language', short: 'Choose the language you are comfortable in.',

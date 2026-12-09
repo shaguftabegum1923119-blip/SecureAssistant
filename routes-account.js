@@ -2,15 +2,15 @@
 // Account, profile, team, feedback, public lists and emergency numbers.
 module.exports = function register(app, core) {
   const {
-    AGENTS, AI_TOOLS, BASE_BYTES, CATEGORIES, COUNTRY_CODES, LANGUAGES,
-    auth, authAdmin, clientIp, db, eraseUserData, getTime, httpError, notifyOwner,
-    num, planActive, publicCamera, rateLimit, userLimiter, wrap
+    AGENTS, AI_TOOLS, CATEGORIES, COUNTRY_CODES, LANGUAGES,
+    auth, authAdmin, chatCrypto, claimFreeStorage, clientIp, db, eraseUserData, freeBytesOf, getTime, httpError, limitOf, notifyOwner,
+    num, percentOf, planActive, publicCamera, rateLimit, userLimiter, wrap
   } = core;
 
   const PHONE_RE = /^\+[1-9]\d{7,14}$/;
   const isEmail = v => typeof v === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
   const isStrongPassword = p => typeof p === 'string' && p.length >= 8 && /[a-z]/.test(p) && /[A-Z]/.test(p) && /\d/.test(p) && /[^A-Za-z0-9]/.test(p);
-  const registerLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 20, keyGenerator: clientIp });
+  const registerLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 20, keyGenerator: clientIp, message: { error: 'Too many requests - try again later', code: 'TOO_MANY' } });
 
   // ---------- PUBLIC DATA ----------
   app.get('/', (req, res) => res.json({ ok: true, app: 'Secure Assistant', version: 'V15' }));
@@ -38,9 +38,12 @@ module.exports = function register(app, core) {
       countryCode: String(b.countryCode || '').split(' ')[0], countryIso: String(b.countryIso || '').toUpperCase().slice(0, 2),
       language: b.language || 'en', timezone: b.timezone || 'UTC',
       location: { lat: num(b.lat), lng: num(b.lng) },
-      created: Date.now(), storageUsed: 0, storageLimit: BASE_BYTES, ...extra
+      // The free 5 GB comes only from claimFreeStorage (once per verified phone number), so a new account starts at 0.
+      created: Date.now(), storageUsed: 0, storageLimit: 0, freeBytes: 0, ...extra
     };
   }
+  // A failed claim never blocks login or signup; the next phone check (or the daily job) can try again.
+  const tryClaim = (uid, phone) => claimFreeStorage(uid, phone).catch(e => { console.warn('free storage claim failed:', e.message); return false; });
   async function verifyPhoneToken(phone, token) {
     if (!PHONE_RE.test(phone || '')) throw httpError(400, 'Phone must be in +countrycode format');
     if (!token) throw httpError(400, 'Phone OTP verification token required');
@@ -58,6 +61,7 @@ module.exports = function register(app, core) {
     try {
       const doc = buildUserDoc(user.uid, b, { phone: phoneOk ? b.phone : '', phoneVerified: phoneOk });
       await db.collection('users').doc(user.uid).set(doc, { merge: true });
+      if (phoneOk) await tryClaim(user.uid, b.phone);
       res.json({ success: true, uid: user.uid, token: await authAdmin.createCustomToken(user.uid) });
     } catch (e) { await authAdmin.deleteUser(user.uid).catch(() => {}); throw e; }
   }));
@@ -67,6 +71,7 @@ module.exports = function register(app, core) {
     const snap = await ref.get();
     if (!snap.exists) {
       await ref.set(buildUserDoc(req.user.uid, { ...req.body, email: req.user.email || (req.body || {}).email }, { phone: req.user.phone, phoneVerified: !!req.user.phone }));
+      if (req.user.phone) await tryClaim(req.user.uid, req.user.phone);
     }
     res.json({ success: true, user: publicUser((await ref.get()).data()) });
   }));
@@ -74,26 +79,46 @@ module.exports = function register(app, core) {
   app.post('/api/auth/update-profile', auth, wrap(async (req, res) => {
     const b = req.body || {};
     const authUpdate = {}, updates = {};
-    if (b.name !== undefined) { updates.name = b.name; authUpdate.displayName = b.name; }
-    if (b.photoUrl !== undefined) { updates.photoUrl = b.photoUrl; authUpdate.photoURL = b.photoUrl; }
+    // Security review 5 Dec 2026: every field is checked and limited in length.
+    if (b.name !== undefined) { const n = String(b.name).trim().slice(0, 100); updates.name = n; authUpdate.displayName = n || null; }
+    if (b.photoUrl !== undefined) {
+      const p = String(b.photoUrl || '').trim();
+      if (p && (!/^https:\/\/[^\s"'<>]+$/.test(p) || p.length > 500)) throw httpError(400, 'Photo link must be an https address');
+      updates.photoUrl = p; authUpdate.photoURL = p || null;
+    }
     if (b.newEmail !== undefined) {
-      if (!isEmail(b.newEmail)) throw httpError(400, 'Valid email required');
+      if (!isEmail(b.newEmail) || String(b.newEmail).length > 200) throw httpError(400, 'Valid email required');
       updates.email = b.newEmail; authUpdate.email = b.newEmail; authUpdate.emailVerified = false;
     }
     if (b.phone !== undefined) { await verifyPhoneToken(b.phone, b.phoneIdToken); updates.phone = b.phone; updates.phoneVerified = true; }
-    if (b.address !== undefined) updates.address = b.address;
-    if (b.language !== undefined) updates.language = b.language;
-    if (b.timezone !== undefined) updates.timezone = b.timezone;
+    if (b.address !== undefined) updates.address = String(b.address).trim().slice(0, 300);
+    if (b.language !== undefined) {
+      if (!/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(String(b.language))) throw httpError(400, 'Invalid language code');
+      updates.language = String(b.language);
+    }
+    if (b.timezone !== undefined) {
+      const tz = String(b.timezone).slice(0, 64);
+      try { new Intl.DateTimeFormat('en', { timeZone: tz }); } catch (e) { throw httpError(400, 'Invalid timezone'); }
+      updates.timezone = tz;
+    }
     if (b.biometricLock !== undefined) updates.biometricLock = b.biometricLock === true || b.biometricLock === 'true';
     if (b.countryCode !== undefined) updates.countryCode = String(b.countryCode).split(' ')[0];
     if (b.countryIso !== undefined) updates.countryIso = String(b.countryIso).toUpperCase().slice(0, 2);
     if (b.lat !== undefined || b.lng !== undefined) updates.location = { lat: num(b.lat), lng: num(b.lng) };
     if (!Object.keys(updates).length) throw httpError(400, 'No fields to update');
     if (Object.keys(authUpdate).length) {
-      try { await authAdmin.updateUser(req.user.uid, authUpdate); } catch (e) { throw httpError(400, 'Auth update failed: ' + e.message); }
+      // The Firebase error text is never sent back (it can contain an email or internal details).
+      try { await authAdmin.updateUser(req.user.uid, authUpdate); }
+      catch (e) {
+        const code = String(e.code || '');
+        if (code === 'auth/email-already-exists') throw httpError(409, 'This email is already used by another account.');
+        if (code === 'auth/invalid-email') throw httpError(400, 'Valid email required');
+        throw httpError(400, 'Could not update the login details. Please try again.');
+      }
     }
     updates.updatedAt = Date.now();
     await db.collection('users').doc(req.user.uid).set(updates, { merge: true });
+    if (updates.phoneVerified) await tryClaim(req.user.uid, updates.phone);
     res.json({ success: true, user: publicUser((await db.collection('users').doc(req.user.uid).get()).data()) });
   }));
 
@@ -115,7 +140,7 @@ module.exports = function register(app, core) {
     res.json({ success: true });
   }));
 
-  const clientErrorLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 30, keyGenerator: clientIp });
+  const clientErrorLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 30, keyGenerator: clientIp, message: { error: 'Too many requests - try again later', code: 'TOO_MANY' } });
   const clientErrorTimes = [];
   app.post('/api/client-error', clientErrorLimiter, wrap(async (req, res) => {
     const b = req.body || {};
@@ -140,14 +165,31 @@ module.exports = function register(app, core) {
     ]);
     res.json({ holders: h.docs.map(d => ({ id: d.id, ...d.data() })), holdersLimit: 3, staff: s.docs.map(d => ({ id: d.id, ...d.data() })) });
   }));
-  app.post('/api/team/add-holder', auth, wrap(async (req, res) => {
+  // Security review 5 Dec 2026: team entries are details of OTHER people, so every field is checked and limited.
+  const TEAM_PERMS = ['view', 'alerts', 'cameras', 'storage', 'reports'];
+  function teamFields(b, { needEmailOk = false } = {}) {
+    const name = String(b.name || '').trim().slice(0, 80);
+    if (!name) throw httpError(400, 'Name required');
+    const phone = String(b.phone || '').trim();
+    const digits = phone.replace(/\D/g, '').length;
+    if (phone && (!/^\+?[0-9 ()\-]{6,24}$/.test(phone) || digits < 6 || digits > 15)) throw httpError(400, 'Phone number is not valid');
+    const email = String(b.email || '').trim();
+    if (needEmailOk && email && (!isEmail(email) || email.length > 200)) throw httpError(400, 'Valid email required');
+    return { name, phone, email };
+  }
+  app.post('/api/team/add-holder', auth, userLimiter(30), wrap(async (req, res) => {
+    const f = teamFields(req.body || {}, { needEmailOk: true });
     const snap = await db.collection('team_holders').where('ownerUid', '==', req.user.uid).get();
     if (snap.size >= 3) throw httpError(400, 'Maximum 3 holders');
-    await db.collection('team_holders').add({ ownerUid: req.user.uid, name: req.body.name || '', phone: req.body.phone || '', email: req.body.email || '', role: 'App Holder', permissions: req.body.permissions || ['view'], created: Date.now() });
+    const asked = Array.isArray(req.body.permissions) ? req.body.permissions : ['view'];
+    const permissions = [...new Set(asked.map(String).filter(p => TEAM_PERMS.includes(p)))];
+    await db.collection('team_holders').add({ ownerUid: req.user.uid, name: f.name, phone: f.phone, email: f.email, role: 'App Holder', permissions: permissions.length ? permissions : ['view'], created: Date.now() });
     res.json({ success: true });
   }));
-  app.post('/api/team/add-staff', auth, wrap(async (req, res) => {
-    await db.collection('team_staff').add({ ownerUid: req.user.uid, name: req.body.name || '', phone: req.body.phone || '', role: req.body.role || 'Staff', created: Date.now() });
+  app.post('/api/team/add-staff', auth, userLimiter(60), wrap(async (req, res) => {
+    const f = teamFields(req.body || {});
+    const role = String(req.body.role || 'Staff').trim().slice(0, 40) || 'Staff';
+    await db.collection('team_staff').add({ ownerUid: req.user.uid, name: f.name, phone: f.phone, role, created: Date.now() });
     res.json({ success: true });
   }));
   app.delete('/api/team/:kind/:id', auth, wrap(async (req, res) => {
@@ -177,12 +219,14 @@ module.exports = function register(app, core) {
     res.json({ success: true });
   }));
 
-  app.post('/api/emergency/action', auth, wrap(async (req, res) => {
-    const type = String(req.body.emergencyType || 'General');
+  app.post('/api/emergency/action', auth, userLimiter(30), wrap(async (req, res) => {
+    // Security review 5 Dec 2026: only known types are stored and echoed back (no free text in the SMS text).
+    const asked = String(req.body.emergencyType || 'General');
+    const type = ['General', 'Fall', 'Fire', 'Weapon', 'Intrusion', 'Medical'].includes(asked) ? asked : 'General';
     const u = (await db.collection('users').doc(req.user.uid).get()).data() || {};
     const { emergencyFor } = core;
     const e = emergencyFor(req.body.countryIso || u.countryIso, u.countryCode);
-    const key = { Fall: 'medical', Fire: 'fire', Weapon: 'police', Intrusion: 'police' }[type] || 'general';
+    const key = { Fall: 'medical', Medical: 'medical', Fire: 'fire', Weapon: 'police', Intrusion: 'police' }[type] || 'general';
     const loc = u.location || {};
     const hasLoc = loc.lat != null && loc.lng != null;
     const liveLink = hasLoc ? `https://maps.google.com/?q=${loc.lat},${loc.lng}` : null;
@@ -210,12 +254,12 @@ module.exports = function register(app, core) {
       db.collection('team_staff').where('ownerUid', '==', uid).get()
     ]);
     const u = userSnap.data() || {};
-    const used = u.storageUsed || 0, limit = u.storageLimit || BASE_BYTES;
+    const used = u.storageUsed || 0, limit = limitOf(u);
     res.json({
       user: publicUser(u),
       cameras: { count: camSnap.size, list: camSnap.docs.map(publicCamera) },
       team: { holders: holdSnap.docs.map(d => ({ id: d.id, ...d.data() })), staff: staffSnap.docs.map(d => ({ id: d.id, ...d.data() })) },
-      storage: { used, limit, percent: Math.round((used / limit) * 100) },
+      storage: { used, limit, percent: percentOf(used, limit), freeGB: Math.round(freeBytesOf(u) / (1024 ** 3)) },
       subscription: { isPro: planActive(u), planExpiry: u.planExpiry || null, cameraCount: u.cameraCount || 0, billingType: u.billingType || null, autoRenew: !!u.autoRenew }
     });
   }));
@@ -230,6 +274,7 @@ module.exports = function register(app, core) {
       db.collection('users').doc(uid).get(), pull('cameras', 'uid'), pull('billing_clips', 'uid'), pull('chats', 'uid'), pull('faces', 'uid'),
       pull('alerts', 'userUid'), pull('offline_clips', 'uid'), pull('daily_reports', 'uid'), pull('payments', 'userUid')
     ]);
+    for (const c of chats) c.message = chatCrypto.open(c.message, uid); // the export is readable by its owner
     res.setHeader('Content-Disposition', 'attachment; filename="secure-assistant-export.json"');
     res.json({ exportedAt: new Date().toISOString(), user: publicUser(userSnap.data()), cameras, billing_clips: billing, chats, faces_metadata: faces, alerts, offline_clips_metadata: offline, daily_reports: reports, payments });
   }));

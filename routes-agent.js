@@ -3,12 +3,14 @@
 // are NEVER run automatically. They are only written to pending_approvals for the owner to approve.
 module.exports = function register(app, core) {
   const {
-    ANTHROPIC_API_KEY, BASE_BYTES, BETA_TOOL_NAMES, COMING_SOON_NAMES, LIVE_TOOL_NAMES, STORAGE_PLANS,
-    auth, calcRate, db, envInt, fetch, getTime, httpError, notifyOwner, planActive, takeDaily, userLimiter, wrap
+    ANTHROPIC_API_KEY, BETA_TOOL_NAMES, COMING_SOON_NAMES, LIVE_TOOL_NAMES, STORAGE_PLANS,
+    addDaily, aiGuard, aiLedger, aiRules, aiSpentToday, auth, calcRate, chatCrypto, db, envInt, fetch, getPrice, getTime, globalAiSpentToday, httpError,
+    limitOf, notifyOwner, peekDaily, planActive, recordAiCost, userLimiter, wrap
   } = core;
-
-  const MODEL_BIG = process.env.ANTHROPIC_MODEL || 'claude-sonnet-5-5';
-  const MODEL_FAST = process.env.ANTHROPIC_MODEL_FAST || 'claude-haiku-5-5';
+  const { estimateCostUsd } = require('./aiPricing');
+  const providers = aiRules.makeProviders((...a) => (globalThis.fetch ? globalThis.fetch(...a) : fetch(...a))); // see routes-wahab.js
+  // Models now come from aiRules.js (ANTHROPIC_MODEL_SONNET / ANTHROPIC_MODEL_HAIKU). The old support-only names
+  // ANTHROPIC_MODEL and ANTHROPIC_MODEL_FAST are no longer read.
   // Hard questions (legal, medical, money disputes) go to the bigger model, routine ones to the cheaper one.
   const EXPERT_RE = /(legal|law|lawyer|court|police|fir\b|medical|doctor|tax|gst|dispute|complaint|consumer|insurance|contract|वकील|कानून|अदालत|पुलिस|डॉक्टर|शिकायत)/i;
   const TICKET_CATEGORIES = ['payment', 'camera', 'storage', 'account', 'bug', 'other'];
@@ -18,32 +20,57 @@ module.exports = function register(app, core) {
 
   async function userChats(uid) {
     let docs;
-    try { docs = (await db.collection('support_chats').where('uid', '==', uid).orderBy('created', 'desc').limit(12).get()).docs; }
+    try { docs = (await db.collection('support_chats').where('uid', '==', uid).orderBy('created', 'desc').limit(8).get()).docs; }
     catch (e) { console.warn('support_chats index missing:', e.message); docs = (await db.collection('support_chats').where('uid', '==', uid).limit(50).get()).docs; }
-    return docs.map(d => d.data()).sort((a, b) => (a.created || 0) - (b.created || 0)).slice(-12);
+    return docs.map(d => chatCrypto.openDoc(d.data(), uid)).sort((a, b) => (a.created || 0) - (b.created || 0)).slice(-8); // was 12 (cost)
   }
 
   // Works for every logged-in customer, including those without a paid plan or with a failed payment.
+  // 5 Dec 2026: free customers get FREE_SUPPORT_DAILY_LIMIT (default 5) messages a day, paid ones SUPPORT_DAILY_LIMIT (20);
+  // counted only after a good answer; same routing and rupee caps as Wahab (aiRules.js). No cache: the answer uses account info.
   app.post('/api/support/chat', auth, userLimiter(40), wrap(async (req, res) => {
-    if (!ANTHROPIC_API_KEY) throw httpError(503, 'Support chat is not configured yet');
+    if (!process.env.ANTHROPIC_API_KEY && !providers.geminiReady()) throw httpError(503, 'Support chat is not configured yet');
     const uid = req.user.uid;
     const message = clip(req.body.message, 1500);
     if (!message) throw httpError(400, 'message required');
     const u = (await db.collection('users').doc(uid).get()).data() || {};
-    const limit = envInt('SUPPORT_DAILY_LIMIT', 20);
-    const dq = await takeDaily(uid, 'support', limit, u.timezone);
-    if (!dq.allowed) throw httpError(429, `Daily support limit of ${limit} messages reached. You can still send a ticket.`);
+    // A customer with a plan has no message limit: the AI cost allowance (pool) below is the limit. A customer without a
+    // plan keeps the small daily message limit and the small daily rupee cap.
+    const paying = planActive(u);
+    if (!paying) {
+      const limit = envInt('FREE_SUPPORT_DAILY_LIMIT', 5);
+      if (await peekDaily(uid, 'support', u.timezone) >= limit) throw httpError(429, `Daily support limit of ${limit} messages reached. You can still send a ticket.`);
+    }
+    if (aiRules.globalCapReached(await globalAiSpentToday())) return res.json({ success: true, reply: aiRules.BUSY_REPLY, capped: 'app', canRequestApproval: true });
+    const lim = aiGuard.limits();
+    const tot = await aiLedger.totals(uid);
+    const budget = aiGuard.budgetState({ dayUsd: tot.globalDay.costUsd, monthUsd: tot.globalMonth.costUsd }, lim);
+    if (budget.blocked) return res.json({ success: true, reply: aiGuard.TRY_LATER_REPLY, capped: 'app', canRequestApproval: true });
+    if (paying) {
+      const allow = aiGuard.allowanceState({
+        u, now: Date.now(), getPrice, lim, spent: { weekUsd: tot.userWeek.costUsd, monthUsd: tot.userMonth.costUsd },
+        minNeedUsd: aiGuard.minAnswerUsd(message.length + 1500)
+      });
+      if (allow.blocked) {
+        return res.json({
+          success: true, reply: aiGuard.allowanceReply(allow.blocked, allow.resetsOn), capped: 'allowance',
+          allowance: { period: allow.blocked, resetsOn: allow.resetsOn }, canRequestApproval: true
+        });
+      }
+    } else if (aiRules.customerCapReached(await aiSpentToday(uid, u.timezone), aiRules.customerCapInr(u, Date.now(), getPrice))) {
+      return res.json({ success: true, reply: aiRules.CAP_REPLY, capped: 'customer', canRequestApproval: true });
+    }
 
     const info = {
       planActive: planActive(u), planExpiry: u.planExpiry || null, billingType: u.billingType || null, cameras: u.cameraCount || 0,
       autoRenew: !!u.autoRenew, storageUsedGB: Math.round(((u.storageUsed || 0) / (1024 ** 3)) * 100) / 100,
-      storageLimitGB: Math.round(((u.storageLimit || BASE_BYTES) / (1024 ** 3)) * 100) / 100
+      storageLimitGB: Math.round((limitOf(u) / (1024 ** 3)) * 100) / 100
     };
     const system = [
       "NEVER start with Namaste, Hello, Hi, Hey, Bhagwan, Pranam or any greeting. Start directly with the answer in the customer's language.",
       'You are Abdul Wahab, the support voice of the Secure Assistant app (a camera monitoring app). Be polite, short and practical.',
       `Auto-detect the customer's language from their message (saved code: ${u.language || 'en'}) and reply in it, in the same script they use.`,
-      `Prices: Rs ${calcRate(1)} per camera for 1-2 cameras, Rs ${calcRate(3)} for 3-5, Rs ${calcRate(6)} for 6-9, Rs ${calcRate(10)} for 10 or more, per month. Yearly = 11 months price. Free storage 5 GB. Extra storage packs (30 days, GB: Rs): ${JSON.stringify(STORAGE_PLANS)}. Inside the Android app, payment goes through Google Play.`,
+      `Prices: Rs ${calcRate(1)} per camera for 1-2 cameras, Rs ${calcRate(3)} for 3-5, Rs ${calcRate(6)} for 6-9, Rs ${calcRate(10)} for 10 or more, per month. Adding a camera never lowers the total (for example 5 cameras cost Rs ${getPrice(5).monthly} and 9 cameras Rs ${getPrice(9).monthly} a month). Yearly = 11 months price. Free storage 5 GB. Extra storage packs (30 days, GB: Rs): ${JSON.stringify(STORAGE_PLANS)}. Inside the Android app, payment goes through Google Play.`,
       `Tools that work today: ${LIVE_TOOL_NAMES.join(', ')}. Partly working: ${BETA_TOOL_NAMES.join(', ')}. NOT built yet: ${COMING_SOON_NAMES.join(', ')}. Never say a coming-soon tool works.`,
       'You CANNOT refund, change plans, delete accounts or edit account details yourself. If the customer wants one of these, explain they can tap the request button in the app, the owner reviews it, and you cannot promise the result. Never promise a refund.',
       'For payment problems: ask them to check their UPI/bank app, wait a few minutes, retry, and send a ticket with the date and amount if money was cut but the plan did not start.',
@@ -57,36 +84,35 @@ module.exports = function register(app, core) {
     try {
       for (const h of await userChats(uid)) {
         const role = h.role === 'assistant' ? 'assistant' : 'user';
-        const text = clip(h.message, 1200);
+        const text = clip(h.message, 800);
         if (!text || (!hist.length && role === 'assistant') || (hist.length && hist[hist.length - 1].role === role)) continue;
         hist.push({ role, content: text });
       }
     } catch (e) { console.warn('support history unavailable:', e.message); }
     if (hist.length && hist[hist.length - 1].role === 'user') hist.pop();
 
-    const model = EXPERT_RE.test(message) || message.length > 600 ? MODEL_BIG : MODEL_FAST;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 40000);
-    let reply;
-    try {
-      const r = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-        body: JSON.stringify({ model, max_tokens: 800, system, messages: [...hist, { role: 'user', content: message }] }),
-        signal: controller.signal
-      });
-      if (!r.ok) { console.error('Anthropic API error (support)', r.status, (await r.text()).slice(0, 300)); throw httpError(502, 'Support is busy, please try again'); }
-      const out = await r.json();
-      reply = (out.content || []).filter(b => b.type === 'text').map(b => b.text).join('\n').trim();
-    } catch (e) {
-      if (e.status) throw e;
-      throw httpError(502, e.name === 'AbortError' ? 'Support took too long, please try again' : 'Support is unreachable, please try again');
-    } finally { clearTimeout(timer); }
-    if (!reply) throw httpError(502, 'Support gave an empty answer, please try again');
+    // Support keeps its own wider "deep" list (EXPERT_RE above) on top of aiRules.classify.
+    const tier = EXPERT_RE.test(message) ? 'deep' : aiRules.classify(message, false);
+    const plan = aiRules.routePlan(tier, false, providers.geminiReady());
+    let ans;
+    try { ans = await aiRules.runPlan(plan, providers.callStep({ system, history: hist, content: message, text: message, maxTokens: 500 })); } // was 800
+    catch (e) {
+      console.error('Support: every AI provider failed:', (e.failed || []).map(f => `${f.provider}:${f.code}`).join(', '));
+      throw httpError(502, 'Support is busy, please try again'); // not counted, nothing charged
+    }
+    const reply = ans.truncated ? aiGuard.trimToSentence(ans.text) : ans.text;
 
     const wt = getTime(u.timezone);
-    await db.collection('support_chats').add({ uid, role: 'user', message, created: wt.ts, createdAtExact: wt.utcExact });
-    await db.collection('support_chats').add({ uid, role: 'assistant', message: reply, created: wt.ts + 1, createdAtExact: wt.utcExact });
+    await db.collection('support_chats').add({ uid, role: 'user', message: chatCrypto.seal(message, uid), created: wt.ts, createdAtExact: wt.utcExact });
+    await db.collection('support_chats').add({ uid, role: 'assistant', message: chatCrypto.seal(reply, uid), created: wt.ts + 1, createdAtExact: wt.utcExact, model: ans.kind, provider: ans.provider });
+    await addDaily(uid, 'support', u.timezone);
+    // The same token-cost ledger as the assistant chat (no question text), so support and chat share one allowance.
+    const costUsd = estimateCostUsd(ans.kind, ans.usage.inputTokens, ans.usage.outputTokens, 0, 0);
+    await aiLedger.record({
+      uid, planId: u.planId || (u.isPro ? `${u.billingType || 'monthly'}-${u.cameraCount || 1}cam` : 'none'), model: ans.kind,
+      inputTokens: ans.usage.inputTokens, outputTokens: ans.usage.outputTokens, searchCount: 0, costUsd, reason: 'support', escalated: ans.kind === 'sonnet', countsAsQuestion: true
+    });
+    await recordAiCost(uid, u.timezone, ans.costInr);
     res.json({ success: true, reply, canRequestApproval: true });
   }));
 

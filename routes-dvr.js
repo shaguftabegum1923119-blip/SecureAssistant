@@ -3,11 +3,14 @@
 // A small program on the shop's old phone/PC then calls /api/dvr/heartbeat with header X-Bridge-Token.
 // Only a hash of the token is stored, so a leaked database does not leak working tokens.
 module.exports = function register(app, core) {
-  const { auth, clientIp, crypto, db, envInt, httpError, planActive, rateLimit, requirePro, wrap } = core;
+  const { auth, clientIp, crypto, db, envInt, httpError, planActive, rateLimit, requirePro, userLimiter, wrap } = core;
 
   const hashToken = t => (t ? crypto.createHash('sha256').update(String(t)).digest('hex') : '');
   const TOKEN_RE = /^dvr_[a-f0-9]{48}$/;
   const ONLINE_MS = 5 * 60 * 1000;
+  // DVR review 5 Dec 2026: a camera id is a plain record id. Ids with '/' or very long ids made the database
+  // lookup fail with a server error; they are now skipped.
+  const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
   const publicBridge = d => {
     const { tokenHash, ...rest } = d.data();
@@ -18,11 +21,11 @@ module.exports = function register(app, core) {
   const heartbeatLimiter = rateLimit({
     windowMs: 60 * 60 * 1000, max: envInt('DVR_HEARTBEATS_PER_HOUR', 120), standardHeaders: true, legacyHeaders: false,
     keyGenerator: req => hashToken(req.headers['x-bridge-token']) || clientIp(req),
-    message: { error: 'Too many heartbeats - slow down' }
+    message: { error: 'Too many heartbeats - slow down', code: 'TOO_MANY' }
   });
 
   // Owner creates a bridge. The token is shown only in this response.
-  app.post('/api/dvr/register', auth, requirePro, wrap(async (req, res) => {
+  app.post('/api/dvr/register', auth, requirePro, userLimiter(20), wrap(async (req, res) => {
     const uid = req.user.uid, b = req.body || {};
     const existing = await db.collection('dvr_bridges').where('uid', '==', uid).limit(20).get();
     const max = envInt('DVR_MAX_BRIDGES', 5);
@@ -30,8 +33,8 @@ module.exports = function register(app, core) {
     const name = String(b.name || `Bridge ${existing.size + 1}`).trim().slice(0, 80);
     let cameraIds = [];
     if (Array.isArray(b.cameraIds) && b.cameraIds.length) {
-      const ids = [...new Set(b.cameraIds.map(String))].slice(0, 64);
-      const snaps = await db.getAll(...ids.map(id => db.collection('cameras').doc(id)));
+      const ids = [...new Set(b.cameraIds.map(String))].filter(id => ID_RE.test(id)).slice(0, 64);
+      const snaps = ids.length ? await db.getAll(...ids.map(id => db.collection('cameras').doc(id))) : [];
       cameraIds = snaps.filter(s => s.exists && s.data().uid === uid).map(s => s.id);
     }
     const token = 'dvr_' + crypto.randomBytes(24).toString('hex');
@@ -53,7 +56,7 @@ module.exports = function register(app, core) {
     if (!planActive(u)) throw httpError(403, 'Active subscription required');
 
     const b = req.body || {}, now = Date.now();
-    const list = (Array.isArray(b.cameras) ? b.cameras : []).filter(c => c && c.cameraId).slice(0, 64);
+    const list = (Array.isArray(b.cameras) ? b.cameras : []).filter(c => c && ID_RE.test(String(c.cameraId || ''))).slice(0, 64);
     let updated = 0;
     if (list.length) {
       const snaps = await db.getAll(...list.map(c => db.collection('cameras').doc(String(c.cameraId))));

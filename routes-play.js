@@ -5,7 +5,135 @@
 // Render variable needed: REVENUECAT_WEBHOOK_AUTH (the exact value typed in the RevenueCat webhook "Authorization header" field).
 // Play product naming: subscription id "cameras_<count>" with base plan ids "monthly" and "yearly" (example: cameras_3:monthly).
 module.exports = function register(app, core) {
-  const { createAlert, db, httpError, notifyOwner, safeCompare, wrap } = core;
+  const {
+    DAY_MS, STORAGE_PACK_DAYS, auth, createAlert, db, freeBytesOf, httpError, notifyOwner, safeCompare,
+    storagePackState, userLimiter, wrap
+  } = core;
+  const { log } = require('./log');
+  const play = require('./playVerify');
+  // Google is reached through Node's own fetch (looked up at call time, so tests can mock it). No real call in tests.
+  const playApi = play.createPlayApi({ fetchFn: (...a) => globalThis.fetch(...a), env: process.env });
+
+  // ---------------------------------------------------------------------------------------------
+  // POST /api/play/verify  { productId, purchaseToken }   (owner-approved 5 Dec 2026, copy only)
+  // The app sends a Play purchase; the server asks Google, then turns the plan or the pack on.
+  // - Login required; rate limited; product id must be one of the 44 Play products; token checked.
+  // - One verified phone number = one person: the account must have a verified phone.
+  // - Idempotent: a token belongs to the first account that verified it (record play_purchases/<sha256>);
+  //   the same account may send it again (restore, renewal) and only the plan expiry is refreshed;
+  //   a storage pack is granted once per token. Another account gets 409.
+  // - Subscription states: active / grace / canceled-but-paid -> plan on until Google's expiry;
+  //   pending -> 409 (nothing given, the app does not complete it); on hold / paused / expired -> plan off.
+  // ---------------------------------------------------------------------------------------------
+  async function applyPlanDecision(uid, prod, d, rec) {
+    const userRef = db.collection('users').doc(uid);
+    return db.runTransaction(async t => {
+      const u = (await t.get(userRef)).data() || {};
+      if (d.action === 'grant') {
+        // A plan bought on the website (Razorpay) that lasts longer is kept.
+        const other = u.billingSource === 'play' ? 0 : (u.planExpiry || 0);
+        t.set(userRef, {
+          isPro: true, planExpiry: Math.max(d.expiry, other), cameraCount: prod.count, billingType: prod.billingType,
+          billingSource: 'play', playProductId: prod.id, playAutoRenew: !!d.autoRenew, playPurchaseKey: rec.key,
+          playLastCheckedAt: Date.now()
+        }, { merge: true });
+      } else if (d.action === 'revoke' && u.billingSource === 'play' && u.playPurchaseKey === rec.key) {
+        t.set(userRef, { isPro: false, planExpiry: Math.min(d.expiry || Date.now(), Date.now()), playAutoRenew: false, playLastCheckedAt: Date.now() }, { merge: true });
+      }
+      t.set(db.collection('play_purchases').doc(rec.key), {
+        uid, productId: prod.id, kind: 'plan', token: rec.token, state: d.action, expiry: d.expiry || null,
+        autoRenew: !!d.autoRenew, test: !!d.test, updated: Date.now(), ...(rec.isNew ? { created: Date.now() } : {})
+      }, { merge: true });
+      return Math.max(d.expiry || 0, u.billingSource === 'play' ? 0 : (u.planExpiry || 0));
+    });
+  }
+
+  async function verifyPlan(uid, prod, token, rec) {
+    const sub = await playApi.getSubscription(token);
+    const d = play.subscriptionDecision(sub, prod.id, Date.now());
+    if (d.action === 'refuse') throw httpError(d.status, d.message);
+    const expiry = await applyPlanDecision(uid, prod, d, rec);
+    if (d.action === 'revoke') throw httpError(410, 'This subscription has ended. Please buy a plan again.');
+    if (d.needsAck) await playApi.acknowledgeSubscription(prod.id, token).catch(e => log('warn', 'play_ack_failed', { code: e.code }));
+    return { kind: 'plan', expiry, autoRenew: !!d.autoRenew };
+  }
+
+  async function verifyPack(uid, prod, token, rec) {
+    const p = await playApi.getProduct(prod.id, token);
+    const d = play.productDecision(p);
+    if (d.action === 'refuse') throw httpError(d.status, d.message);
+    const userRef = db.collection('users').doc(uid);
+    const recRef = db.collection('play_purchases').doc(rec.key);
+    const out = await db.runTransaction(async t => {
+      const r = (await t.get(recRef)).data() || {};
+      if (r.granted) return { already: true };
+      const u = (await t.get(userRef)).data() || {};
+      const now = Date.now();
+      const packs = storagePackState(u.storageExtraPacks, now).active;
+      const expiresAt = now + STORAGE_PACK_DAYS * DAY_MS;
+      packs.push({ gb: prod.gb, orderId: 'play:' + rec.key.slice(0, 16), boughtAt: now, expiresAt, remindedAt: null });
+      const st = storagePackState(packs, now, freeBytesOf(u));
+      t.set(userRef, { storageExtraPacks: st.active, storageLimit: st.limitBytes, storageNextExpiry: st.nextExpiry }, { merge: true });
+      t.set(recRef, { uid, productId: prod.id, kind: 'pack', token, granted: true, grantedAt: now, test: !!d.test, updated: now, ...(rec.isNew ? { created: now } : {}) }, { merge: true });
+      return { already: false, expiresAt };
+    });
+    if (d.needsAck) await playApi.acknowledgeProduct(prod.id, token).catch(e => log('warn', 'play_ack_failed', { code: e.code }));
+    return { kind: 'pack', gb: prod.gb, ...out };
+  }
+
+  app.post('/api/play/verify', auth, userLimiter(30), wrap(async (req, res) => {
+    const b = req.body || {};
+    const prod = play.parseProduct(b.productId);
+    if (!prod) throw httpError(400, 'Unknown product');
+    if (!play.validToken(b.purchaseToken)) throw httpError(400, 'Invalid purchase token');
+    if (!playApi.ready()) throw httpError(503, 'Google Play check is not set up yet. Your payment is safe: it will be checked later.');
+    const uid = req.user.uid;
+    const u = (await db.collection('users').doc(uid).get()).data();
+    if (!u || u.deleteRequestedAt) throw httpError(403, 'Account is not active');
+    if (!u.phoneVerified || !u.phone) throw httpError(403, 'Please verify your phone number first.');
+
+    const key = play.tokenKey(b.purchaseToken);
+    const existing = (await db.collection('play_purchases').doc(key).get()).data();
+    if (existing && existing.uid !== uid) throw httpError(409, 'This purchase belongs to another account.');
+    if (existing && existing.productId !== prod.id) throw httpError(409, 'This purchase is for a different plan.');
+    const rec = { key, token: b.purchaseToken, isNew: !existing };
+
+    let out;
+    try {
+      out = prod.kind === 'plan' ? await verifyPlan(uid, prod, b.purchaseToken, rec) : await verifyPack(uid, prod, b.purchaseToken, rec);
+    } catch (e) {
+      if (e.code === 'PURCHASE_NOT_FOUND') throw httpError(400, 'This purchase was not found on Google Play.');
+      if (e.code === 'NOT_CONFIGURED') throw httpError(503, 'Google Play check is not set up yet. Your payment is safe: it will be checked later.');
+      if (e.playStatus) throw httpError(502, 'Google Play did not answer. Please try again in a few minutes.');
+      throw e;
+    }
+    res.json({ success: true, productId: prod.id, ...out });
+  }));
+
+  // Re-checks Play subscriptions that end within 2 days (renewed? cancelled? expired?).
+  // Called by the existing daily /api/cron/storage-cleanup job (no new route). Counts only in the answer.
+  async function refreshPlaySubscriptions(now = Date.now()) {
+    const out = { checked: 0, renewed: 0, ended: 0, failed: 0 };
+    if (!playApi.ready()) return out;
+    const snap = await db.collection('users').where('billingSource', '==', 'play').limit(500).get();
+    for (const d of snap.docs) {
+      const u = d.data();
+      if (!u.playPurchaseKey || !u.playProductId || (u.planExpiry || 0) > now + 2 * DAY_MS) continue;
+      const rec = (await db.collection('play_purchases').doc(u.playPurchaseKey).get()).data();
+      const prod = play.parseProduct(u.playProductId);
+      if (!rec || !rec.token || !prod || prod.kind !== 'plan') continue;
+      out.checked++;
+      try {
+        const dec = play.subscriptionDecision(await playApi.getSubscription(rec.token), prod.id, now);
+        if (dec.action === 'refuse') continue; // pending or unknown: try again tomorrow
+        await applyPlanDecision(d.id, prod, dec, { key: u.playPurchaseKey, token: rec.token, isNew: false });
+        if (dec.action === 'grant' && dec.expiry > (u.planExpiry || 0)) out.renewed++;
+        if (dec.action === 'revoke') out.ended++;
+      } catch (e) { out.failed++; log('warn', 'play_refresh_failed', { code: e.code || e.playStatus }); }
+    }
+    return out;
+  }
+  app.locals.play = { refreshPlaySubscriptions };
 
   const GRANT_EVENTS = ['INITIAL_PURCHASE', 'RENEWAL', 'UNCANCELLATION', 'PRODUCT_CHANGE', 'SUBSCRIPTION_EXTENDED'];
   const PRODUCT_RE = /cameras_(\d+)[:_](monthly|yearly)/i;

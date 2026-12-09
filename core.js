@@ -18,6 +18,13 @@ const path = require('path');
 const fetch = (...args) => import('node-fetch').then(({ default: f }) => f(...args));
 const { LANGUAGES, COUNTRY_CODES, AGENTS, CATEGORIES, AI_TOOLS, LIVE_TOOL_NAMES, BETA_TOOL_NAMES, COMING_SOON_NAMES, CAMERA_METHODS, emergencyFor, STORAGE_PLANS } = require('./staticData');
 const b2 = require('./b2Storage');
+const retention = require('./retention');
+const aiRules = require('./aiRules');
+const aiRouter = require('./aiRouter');
+const aiGuard = require('./aiGuard');
+const { makeLedger } = require('./aiLedger');
+const { makeChatCrypto } = require('./chatCrypto');
+const { freeBytesOf, limitOf, percentOf } = retention;
 
 let RtcTokenBuilder, RtcRole;
 try { ({ RtcTokenBuilder, RtcRole } = require('agora-token')); } catch (e) { /* checked at use */ }
@@ -53,15 +60,29 @@ function safeCompare(a, b) {
   return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
 }
 
-// Price rule: total = number of cameras x the per-camera rate of their slab. Yearly = 11 months (1 month free).
+// Price rule. Tier rate per camera per month: 1-2 Rs 99, 3-5 Rs 85, 6-9 Rs 70, 10+ Rs 60. Yearly = 11 months (1 month free).
 function calcRate(c) { if (c <= 2) return 99; if (c <= 5) return 85; if (c <= 9) return 70; return 60; }
+// Owner's decision 5 Dec 2026: adding a camera must never lower the monthly total.
+// planTotal(n) = the lowest of rate(m) x m for every m >= n (so 5 cameras = Rs 420, 9 cameras = Rs 600).
+// TO REVERT to the plain rule (n x rate(n)), set PRICE_NEVER_DROPS = false. The same rule is in the app
+// (lib/core/billing.dart planMonthlyTotal) and both are tested against test/fixtures/plan_prices.json.
+const PRICE_NEVER_DROPS = true;
+function planTotal(count) {
+  const plain = c => c * calcRate(c);
+  if (!PRICE_NEVER_DROPS) return plain(count);
+  // From 10 cameras on the rate stays Rs 60, so no m above max(count, 10) can be cheaper.
+  let best = plain(count);
+  for (let m = count + 1; m <= Math.max(count, 10); m++) best = Math.min(best, plain(m));
+  return best;
+}
 function getPrice(count, billingType) {
   count = Math.max(1, Math.min(1000, parseInt(count) || 1));
-  const perCamera = calcRate(count);
-  const monthly = count * perCamera;
+  const monthly = planTotal(count);
+  // What one camera costs inside this total (can have paise, for example 9 cameras = Rs 66.67 each).
+  const perCamera = Math.round((monthly / count) * 100) / 100;
   const yearly = monthly * 11;
   const type = String(billingType || 'monthly').toLowerCase() === 'yearly' ? 'yearly' : 'monthly';
-  return { count, perCamera, effectivePerCamera: perCamera, monthly, yearly, billingType: type, payable: type === 'yearly' ? yearly : monthly, days: type === 'yearly' ? 365 : 30 };
+  return { count, perCamera, effectivePerCamera: perCamera, tierRate: calcRate(count), monthly, yearly, billingType: type, payable: type === 'yearly' ? yearly : monthly, days: type === 'yearly' ? 365 : 30 };
 }
 
 function getTime(tz) {
@@ -104,6 +125,8 @@ let db, bucket, authAdmin;
 }
 const razorpay = new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET });
 const FV = admin.firestore.FieldValue;
+const aiLedger = makeLedger({ db, FV });
+const chatCrypto = makeChatCrypto(VAULT_MASTER_SECRET);
 
 const addUsage = async (uid, bytes) => {
   await db.collection('users').doc(uid).set({ storageUsed: FV.increment(bytes) }, { merge: true });
@@ -116,7 +139,7 @@ async function checkStorageAlerts(uid) {
     const ref = db.collection('users').doc(uid);
     const u = (await ref.get()).data();
     if (!u) return;
-    const limit = u.storageLimit || BASE_BYTES, used = u.storageUsed || 0;
+    const limit = limitOf(u), used = u.storageUsed || 0;
     const pct = limit > 0 ? (used / limit) * 100 : 0;
     const flags = u.storageNotified || {};
     if (pct < 80) {
@@ -144,7 +167,7 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 
 const userLimiter = (max, windowMs = 60 * 60 * 1000) => rateLimit({
   windowMs, max, standardHeaders: true, legacyHeaders: false,
   keyGenerator: req => req.user.uid,
-  message: { error: 'Too many requests - try again later' }
+  message: { error: 'Too many requests - try again later', code: 'TOO_MANY' } // same shape as log.js errorBody
 });
 
 // Per-user daily counter that resets at midnight in the customer's own timezone
@@ -162,6 +185,48 @@ async function takeDaily(uid, kind, limit, tz) {
     return { allowed: true, used: used + 1 };
   });
 }
+// Count AFTER success (owner's rule 5 Dec 2026): peekDaily only reads, addDaily adds one when the answer was given.
+async function peekDaily(uid, kind, tz) {
+  const snap = await db.collection('usage_daily').doc(`${uid}_${kind}_${dayKey(tz)}`).get();
+  return snap.exists ? (snap.data().count || 0) : 0;
+}
+async function addDaily(uid, kind, tz) {
+  await db.collection('usage_daily').doc(`${uid}_${kind}_${dayKey(tz)}`)
+    .set({ uid, kind, count: FV.increment(1), updated: Date.now() }, { merge: true });
+}
+
+// ---------- AI spend (rupees) per customer per day and for the whole app per day ----------
+const utcDay = () => new Date().toISOString().slice(0, 10);
+async function aiSpentToday(uid, tz) {
+  const snap = await db.collection('usage_daily').doc(`${uid}_ai_cost_${dayKey(tz)}`).get();
+  return snap.exists ? (snap.data().costInr || 0) : 0;
+}
+async function globalAiSpentToday() {
+  const snap = await db.collection('ai_spend_daily').doc(utcDay()).get();
+  return snap.exists ? (snap.data().costInr || 0) : 0;
+}
+// MOCKED owner alert: writes a row only. No Telegram, no SMS, no email (owner's rule until approved).
+async function mockOwnerAlert(key, text) {
+  await db.collection('owner_alert_outbox').add({ key, text: String(text).slice(0, 300), created: Date.now(), mocked: true });
+  return true;
+}
+async function recordAiCost(uid, tz, inr) {
+  if (!(inr > 0)) return;
+  await db.collection('usage_daily').doc(`${uid}_ai_cost_${dayKey(tz)}`)
+    .set({ uid, kind: 'ai_cost', costInr: FV.increment(inr), updated: Date.now() }, { merge: true });
+  const ref = db.collection('ai_spend_daily').doc(utcDay());
+  const alert = await db.runTransaction(async t => {
+    const s = await t.get(ref);
+    const d = s.exists ? s.data() : {};
+    const spent = (d.costInr || 0) + inr;
+    const send = aiRules.shouldAlertGlobal(spent, !!d.alerted80);
+    t.set(ref, { costInr: spent, updated: Date.now(), ...(send ? { alerted80: true } : {}) }, { merge: true });
+    return send ? spent : null;
+  });
+  // Counts only, no customer data.
+  if (alert != null) await mockOwnerAlert('ai-spend-80', `AI spend today is Rs ${alert.toFixed(2)}, 80 percent of the daily cap Rs ${aiRules.GLOBAL_DAILY_CAP_INR}.`);
+}
+
 const envInt = (name, fallback) => { const n = parseInt(process.env[name], 10); return Number.isFinite(n) && n > 0 ? n : fallback; };
 
 // Deleted, disabled or logged-out-everywhere accounts are refused immediately (one extra Firebase lookup).
@@ -187,7 +252,7 @@ const requirePro = wrap(async (req, res, next) => {
 
 async function assertStorage(uid, size) {
   const u = (await db.collection('users').doc(uid).get()).data() || {};
-  if ((u.storageUsed || 0) + size > (u.storageLimit || BASE_BYTES)) {
+  if ((u.storageUsed || 0) + size > limitOf(u)) {
     checkStorageAlerts(uid); // sends the "storage is full" alert once
     throw httpError(403, 'Storage full - buy extra storage');
   }
@@ -211,10 +276,34 @@ const publicCamera = d => {
 const GB_BYTES = 1024 * 1024 * 1024;
 const STORAGE_PACK_DAYS = envInt('STORAGE_PACK_DAYS', 30);
 // Extra storage is sold in packs that last STORAGE_PACK_DAYS days. Limit = free base + every pack that has not ended.
-function storagePackState(packs, now) {
+// base = the user's free bytes (freeBytesOf(u)): 5 GB, or 0 when the phone number already had its free 5 GB.
+function storagePackState(packs, now, base = BASE_BYTES) {
   const active = (Array.isArray(packs) ? packs : []).filter(p => p && p.expiresAt > now);
   const extraBytes = active.reduce((sum, p) => sum + (p.gb || 0) * GB_BYTES, 0);
-  return { active, limitBytes: BASE_BYTES + extraBytes, nextExpiry: active.length ? Math.min(...active.map(p => p.expiresAt)) : null };
+  return { active, limitBytes: base + extraBytes, nextExpiry: active.length ? Math.min(...active.map(p => p.expiresAt)) : null };
+}
+
+// BACKEND_TODO H: the free 5 GB is given once per verified phone number. The claim is stored under a keyed
+// one-way code of the number (free_storage_claims), never the number itself, and it is kept after account deletion
+// so a new account with the same number gets no second free 5 GB. Returns true when the account has the free 5 GB.
+async function claimFreeStorage(uid, phone) {
+  if (!phone) return false;
+  const claimRef = db.collection('free_storage_claims').doc(retention.phoneKey(phone, VAULT_MASTER_SECRET));
+  const userRef = db.collection('users').doc(uid);
+  return db.runTransaction(async t => {
+    const [c, us] = await Promise.all([t.get(claimRef), t.get(userRef)]);
+    const u = us.data() || {};
+    const d = retention.freeClaimDecision(c.exists ? c.data() : null, u, uid);
+    // Refused: nothing changes. New accounts already start with freeBytes 0; accounts made before this rule
+    // (no freeBytes field) keep the 5 GB they had.
+    if (!d.grant) return false;
+    if (d.writeClaim) t.set(claimRef, { uid, claimedAt: Date.now() });
+    if (!(u.freeClaimed && freeBytesOf(u) > 0)) {
+      const st = storagePackState(u.storageExtraPacks, Date.now(), BASE_BYTES);
+      t.set(userRef, { freeBytes: BASE_BYTES, freeClaimed: true, storageLimit: st.limitBytes }, { merge: true });
+    }
+    return true;
+  });
 }
 
 // ---------- ABDUL WAHAB (AI advisor) + ANALYTICS ----------
@@ -267,22 +356,38 @@ async function notifyOwner(key, text, minGapMs = 30 * 60 * 1000) {
     ownerNoticeTimes.set(key, now);
     const token = process.env.OWNER_TELEGRAM_BOT_TOKEN, chat = process.env.OWNER_TELEGRAM_CHAT_ID;
     if (!token || !chat) { console.warn('[owner notice]', String(text).slice(0, 300)); return false; }
-    const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ chat_id: chat, text: String(text).slice(0, 3500) })
-    });
-    return r.ok;
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 10000); // never wait long for Telegram
+    try {
+      const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, signal: ctl.signal,
+        body: JSON.stringify({ chat_id: chat, text: String(text).slice(0, 3500) })
+      });
+      return r.ok;
+    } finally { clearTimeout(timer); }
   } catch (e) { console.warn('owner notice failed:', e.message); return false; }
+}
+
+// Sends a push to a customer's phones and removes the tokens that Firebase says are dead (app removed, token expired),
+// so they are not tried again. Never throws.
+const DEAD_TOKEN_CODES = ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token'];
+async function sendPush(uid, tokens, notification) {
+  if (!Array.isArray(tokens) || !tokens.length) return { sent: 0, removed: 0 };
+  try {
+    const resp = await admin.messaging().sendEachForMulticast({ tokens, notification });
+    const dead = [];
+    (resp && Array.isArray(resp.responses) ? resp.responses : []).forEach((r, i) => {
+      if (r && !r.success && r.error && DEAD_TOKEN_CODES.includes(r.error.code)) dead.push(tokens[i]);
+    });
+    if (dead.length) await db.collection('users').doc(uid).set({ fcmTokens: FV.arrayRemove(...dead) }, { merge: true });
+    return { sent: (resp && resp.successCount) || 0, removed: dead.length };
+  } catch (e) { console.warn('push failed:', e.message); return { sent: 0, removed: 0 }; }
 }
 
 async function createAlert(uid, u, { cameraId, alertType, message }) {
   const wt = getTime(u.timezone);
   const alertData = { alertId: 'alert_' + wt.ts, userUid: uid, cameraId: cameraId || null, alertType, message, created: wt.ts, createdAtExact: wt.utcExact, beforeExact: wt.beforeExact, afterExact: wt.afterExact, auto: true };
   await db.collection('alerts').add(alertData);
-  try {
-    const tokens = u.fcmTokens || [];
-    if (tokens.length) await admin.messaging().sendEachForMulticast({ tokens, notification: { title: alertType, body: message } });
-  } catch (e) { console.warn('push failed:', e.message); }
+  await sendPush(uid, u.fcmTokens || [], { title: alertType, body: message });
   return alertData;
 }
 
@@ -319,9 +424,16 @@ async function eraseUserData(uid) {
     ['footfall', 'uid'], ['alerts', 'userUid'], ['incidents', 'userUid'], ['team_holders', 'ownerUid'], ['team_staff', 'ownerUid'],
     ['secure_codes', 'uid'], ['share_links', 'uid'], ['daily_reports', 'uid'], ['emergencies', 'uid'], ['feedback', 'uid'],
     ['usage_daily', 'uid'], ['client_errors', 'uid'], ['watch_state', 'uid'],
-    ['support_chats', 'uid'], ['support_tickets', 'uid'], ['pending_approvals', 'uid'], ['dvr_bridges', 'uid']];
+    ['support_chats', 'uid'], ['support_tickets', 'uid'], ['pending_approvals', 'uid'], ['dvr_bridges', 'uid'],
+    ['attendance', 'uid'], // attendance holds staff names; it must not wait for its 90-day expiry
+    ['recording_warning_outbox', 'uid'],
+    ['ai_ledger', 'uid'], ['ai_totals', 'uid']]; // the AI usage rows of the customer (numbers only, no text)
+  // free_storage_claims is NOT deleted on purpose: it holds only a one-way code of the phone number and the date,
+  // so the free 5 GB is not given again to a new account with the same number (privacy page says so).
   for (const [col, field] of targets) await deleteWhere(col, field, uid);
   try { await authAdmin.deleteUser(uid); } catch (e) { if (e.code !== 'auth/user-not-found') throw e; }
+  // BACKEND_TODO I1: proof that the 7-day promise was kept. Account id and dates only, no personal data.
+  await db.collection('deletion_log').doc(uid).set({ uid, requestedAt: u.deleteRequestedAt || null, doneAt: Date.now() }, { merge: true });
   await db.collection('users').doc(uid).delete(); // last, so a failed run stays 'pending' and the cron retries
 }
 
@@ -330,8 +442,9 @@ module.exports = {
   COUNTRY_CODES, CRON_SECRET, DAY_MS, FV, GB_BYTES, LANGUAGES, LIVE_TOOL_NAMES, NO_REVOKE_CHECK, PORT, PYTHON_AI_URL,
   PYTHON_SECRET, REQUIRED_ENV, Razorpay, RtcRole, RtcTokenBuilder, STORAGE_PACK_DAYS, STORAGE_PLANS, VAULT_MASTER_SECRET,
   addUsage, admin, assertStorage, auth, authAdmin, bucket, buildContext, bump, calcRate, cameraHealthStatus,
-  checkStorageAlerts, clientIp, cors, createAlert, crypto, dayKey, db, decryptBuffer, deleteWhere, emergencyFor,
-  encryptBuffer, encryptText, envInt, eraseUserData, express, fetch, fs, getPrice, getTime, helmet, httpError, localParts,
+  checkStorageAlerts, claimFreeStorage, freeBytesOf, limitOf, percentOf, retention,
+  aiRules, aiRouter, aiGuard, aiLedger, chatCrypto, sendPush, peekDaily, addDaily, aiSpentToday, globalAiSpentToday, recordAiCost, mockOwnerAlert, clientIp, cors, createAlert, crypto, dayKey, db, decryptBuffer, deleteWhere, emergencyFor,
+  encryptBuffer, encryptText, envInt, eraseUserData, express, fetch, fs, getPrice, planTotal, PRICE_NEVER_DROPS, getTime, helmet, httpError, localParts,
   missing, multer, notifyOwner, num, ownerNoticeTimes, path, planActive, publicCamera, rateLimit, razorpay, recentDocs,
   requirePro, safeCompare, sanitizeFilename, storagePackState, takeDaily, upload, userLimiter, vaultKey, wrap
 };

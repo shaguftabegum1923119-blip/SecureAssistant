@@ -2,9 +2,9 @@
 // Payments, subscriptions, billing counters, extra storage and the encrypted vault.
 module.exports = function register(app, core) {
   const {
-    BASE_BYTES, DAY_MS, FV, Razorpay, STORAGE_PACK_DAYS, STORAGE_PLANS,
-    addUsage, assertStorage, auth, bucket, checkStorageAlerts, crypto, db, decryptBuffer, encryptBuffer,
-    getPrice, getTime, httpError, num, planActive, razorpay, safeCompare, sanitizeFilename, storagePackState, upload, wrap
+    DAY_MS, FV, Razorpay, STORAGE_PACK_DAYS, STORAGE_PLANS,
+    addUsage, assertStorage, auth, bucket, checkStorageAlerts, crypto, db, decryptBuffer, encryptBuffer, freeBytesOf,
+    getPrice, getTime, httpError, limitOf, num, percentOf, planActive, razorpay, safeCompare, sanitizeFilename, storagePackState, upload, userLimiter, wrap
   } = core;
   const WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET;
 
@@ -52,7 +52,7 @@ module.exports = function register(app, core) {
       const packs = storagePackState(ud.storageExtraPacks, now).active;
       const expiresAt = now + (o.days || STORAGE_PACK_DAYS) * DAY_MS;
       packs.push({ gb: o.gb, orderId, boughtAt: now, expiresAt, remindedAt: null });
-      const st = storagePackState(packs, now);
+      const st = storagePackState(packs, now, freeBytesOf(ud));
       t.update(ref, { verified: true, paymentId, verifiedAt: FV.serverTimestamp() });
       t.set(userRef, { storageExtraPacks: st.active, storageLimit: st.limitBytes, storageNextExpiry: st.nextExpiry }, { merge: true });
       return { already: false, addedGB: o.gb, expiresAt };
@@ -64,7 +64,7 @@ module.exports = function register(app, core) {
 
   app.post('/api/payment/calculate', auth, (req, res) => res.json({ ...getPrice(countFromBody(req.body), req.body.billingType), baseGB: 5 }));
 
-  app.post('/api/payment/generate-qr', auth, wrap(async (req, res) => {
+  app.post('/api/payment/generate-qr', auth, userLimiter(30), wrap(async (req, res) => {
     const price = getPrice(countFromBody(req.body), req.body.billingType);
     const order = await razorpay.orders.create({
       amount: price.payable * 100, currency: 'INR', receipt: 'rec_' + Date.now(),
@@ -87,9 +87,13 @@ module.exports = function register(app, core) {
 
   // Razorpay webhook: the reliable path (works even if the app is closed after paying)
   app.post('/api/payment/webhook', wrap(async (req, res) => {
+    // Security review 5 Dec 2026: a missing secret or a body that is not raw JSON gives a clear answer, not a crash.
+    if (!WEBHOOK_SECRET) throw httpError(503, 'Payment webhook is not configured');
+    if (!Buffer.isBuffer(req.body) || !req.body.length) throw httpError(400, 'SIG_FAIL');
     const expected = crypto.createHmac('sha256', WEBHOOK_SECRET).update(req.body).digest('hex');
     if (!safeCompare(expected, req.headers['x-razorpay-signature'])) throw httpError(400, 'SIG_FAIL');
-    const event = JSON.parse(req.body.toString());
+    let event;
+    try { event = JSON.parse(req.body.toString()); } catch (e) { throw httpError(400, 'Bad webhook body'); }
     const pay = event.payload && event.payload.payment && event.payload.payment.entity;
     const subEntity = event.payload && event.payload.subscription && event.payload.subscription.entity;
     if (subEntity && event.event === 'subscription.charged' && pay) {
@@ -117,7 +121,7 @@ module.exports = function register(app, core) {
   // ---------- STORAGE ----------
   app.get('/api/storage/status', auth, wrap(async (req, res) => {
     const u = (await db.collection('users').doc(req.user.uid).get()).data() || {};
-    const used = u.storageUsed || 0, limit = u.storageLimit || BASE_BYTES, percent = Math.round((used / limit) * 100);
+    const used = u.storageUsed || 0, limit = limitOf(u), percent = percentOf(used, limit);
     checkStorageAlerts(req.user.uid);
     res.json({
       used, limit, percent, warning: percent >= 80 ? `Storage ${percent}% full - buy extra storage` : null, isPro: !!u.isPro, expiry: u.planExpiry || null, plans: STORAGE_PLANS, packDays: STORAGE_PACK_DAYS,
@@ -125,7 +129,7 @@ module.exports = function register(app, core) {
     });
   }));
 
-  app.post('/api/storage/buy-extra', auth, wrap(async (req, res) => {
+  app.post('/api/storage/buy-extra', auth, userLimiter(30), wrap(async (req, res) => {
     const gb = parseInt(req.body.gb);
     if (!STORAGE_PLANS[gb]) throw httpError(400, 'Valid GB: ' + Object.keys(STORAGE_PLANS).join(', '));
     const price = STORAGE_PLANS[gb];
@@ -171,7 +175,7 @@ module.exports = function register(app, core) {
     res.json({ success: true });
   }));
 
-  app.post('/api/vault/share', auth, wrap(async (req, res) => {
+  app.post('/api/vault/share', auth, userLimiter(60), wrap(async (req, res) => {
     const v = await db.collection('vault').doc(String(req.body.hash || '')).get();
     if (!v.exists || v.data().uid !== req.user.uid) throw httpError(403, 'Not yours');
     const token = crypto.randomBytes(24).toString('hex');
@@ -201,14 +205,18 @@ module.exports = function register(app, core) {
   }));
 
   // ---------- BILLING DATA (data only, no video) ----------
-  app.post('/api/billing/clip-save', auth, wrap(async (req, res) => {
+  // Security review 5 Dec 2026: text fields are limited in length and the counts are kept in a sane range.
+  const clip = (v, max, dflt = '') => (v === undefined || v === null ? dflt : String(v).trim().slice(0, max)) || dflt;
+  app.post('/api/billing/clip-save', auth, userLimiter(120), wrap(async (req, res) => {
     const b = req.body || {};
     const amount = num(b.amount, 0);
     if (amount < 0) throw httpError(400, 'amount cannot be negative');
+    if (amount > 10000000) throw httpError(400, 'amount is too large');
     const wt = getTime(b.timezone);
+    const persons = Math.min(Math.max(parseInt(b.personCount) || 1, 1), 1000);
     const report = {
-      uid: req.user.uid, cameraId: b.cameraId || null, amount, mode: b.mode || '', fromWhere: b.fromWhere || '', toWhere: b.toWhere || '',
-      customerName: b.customerName || '', personCount: parseInt(b.personCount) || 1, counterNo: b.counterNo || 'C1',
+      uid: req.user.uid, cameraId: b.cameraId ? clip(b.cameraId, 64) : null, amount, mode: clip(b.mode, 40), fromWhere: clip(b.fromWhere, 120), toWhere: clip(b.toWhere, 120),
+      customerName: clip(b.customerName, 100), personCount: persons, counterNo: clip(b.counterNo, 20, 'C1'),
       isBillingClip: true, neverDelete: true, created: wt.ts, createdAtExact: wt.utcExact, local: wt.local
     };
     report.sizeBytes = JSON.stringify(report).length;
@@ -256,7 +264,7 @@ module.exports = function register(app, core) {
   const validSubSignature = (subId, paymentId, sig) =>
     safeCompare(crypto.createHmac('sha256', process.env.RAZORPAY_KEY_SECRET).update(paymentId + '|' + subId).digest('hex'), sig);
 
-  app.post('/api/payment/subscribe', auth, wrap(async (req, res) => {
+  app.post('/api/payment/subscribe', auth, userLimiter(20), wrap(async (req, res) => {
     const cur = (await db.collection('users').doc(req.user.uid).get()).data() || {};
     if (cur.autoRenew && cur.subscriptionId) throw httpError(409, 'Auto-renew is already active. Cancel it first to change the plan.');
     const price = getPrice(countFromBody(req.body), req.body.billingType);

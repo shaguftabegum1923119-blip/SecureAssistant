@@ -5,7 +5,7 @@ module.exports = function register(app, core) {
     CAMERA_METHODS, DAY_MS, FV, PYTHON_AI_URL, PYTHON_SECRET, RtcRole, RtcTokenBuilder,
     addUsage, admin, assertStorage, auth, bucket, buildContext, cameraHealthStatus, createAlert, crypto, db,
     encryptBuffer, encryptText, envInt, fetch, getPrice, getTime, httpError, localParts, missing, notifyOwner,
-    num, publicCamera, requirePro, sanitizeFilename, takeDaily, upload, userLimiter, wrap
+    num, planActive, publicCamera, requirePro, sanitizeFilename, sendPush, takeDaily, upload, userLimiter, wrap
   } = core;
   const FormData = require('form-data');
   const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -50,21 +50,22 @@ module.exports = function register(app, core) {
     if (existing.size >= limit) throw httpError(403, `Camera limit ${limit} reached`);
     const wt = getTime(b.timezone);
     const cam = {
-      uid: req.user.uid, name: b.name || `Camera ${existing.size + 1}`, type,
+      uid: req.user.uid, name: String(b.name || `Camera ${existing.size + 1}`).slice(0, 80), type,
       channelName: `cctv_${req.user.uid}_${wt.ts}_${existing.size}`,
-      location: { lat: num(b.lat), lng: num(b.lng), label: b.locationLabel || '' },
+      location: { lat: num(b.lat), lng: num(b.lng), label: String(b.locationLabel || '').slice(0, 120) },
       created: wt.ts, createdAtExact: wt.utcExact
     };
     if (type === 'ip_rtsp') {
-      if (!/^rtsp:\/\//i.test(b.rtspUrl || '')) throw httpError(400, 'rtspUrl must start with rtsp://');
+      if (!/^rtsp:\/\//i.test(b.rtspUrl || '') || String(b.rtspUrl).length > 500) throw httpError(400, 'rtspUrl must start with rtsp:// (max 500 characters)');
       cam.rtspEnc = encryptText(b.rtspUrl, req.user.uid);
     }
     if (type === 'serial_password') {
       if (!b.serialNumber || !b.password) throw httpError(400, 'serialNumber and password required');
+      if (String(b.serialNumber).length > 100 || String(b.password).length > 200) throw httpError(400, 'serialNumber or password too long');
       cam.serialNumber = String(b.serialNumber); cam.passwordEnc = encryptText(b.password, req.user.uid);
     }
     if (type === 'tv_link') {
-      if (!/^https?:\/\//i.test(b.tvLink || '')) throw httpError(400, 'tvLink must be an http(s) link');
+      if (!/^https?:\/\//i.test(b.tvLink || '') || String(b.tvLink).length > 500) throw httpError(400, 'tvLink must be an http(s) link (max 500 characters)');
       cam.tvLink = b.tvLink;
     }
     const ref = await db.collection('cameras').add(cam);
@@ -136,15 +137,23 @@ module.exports = function register(app, core) {
       channel = channelName;
     } else throw httpError(400, 'channelName or secureCode required');
     const limit = envInt('AGORA_DAILY_SESSIONS', 4); // both viewer and publisher share this daily count
-    const q = await takeDaily(req.user.uid, 'agora_session', limit, (req.userDoc || {}).timezone);
-    if (!q.allowed) throw httpError(429, `Daily live-video limit reached (${limit} sessions, about 20 minutes). It resets at midnight in your timezone.`);
     const seconds = Math.min(600, Math.max(60, envInt('AGORA_TOKEN_MINUTES', 5) * 60));
+    const q = await takeDaily(req.user.uid, 'agora_session', limit, (req.userDoc || {}).timezone);
+    // 5 Dec 2026: when the free daily sessions are used up, bought "extra live time" minutes are used
+    // (one token = its minutes, taken from the pack that ends first). Before this, bought minutes were never used.
+    let fromExtraMinutes = false;
+    if (!q.allowed) {
+      const extras = app.locals.extras;
+      fromExtraMinutes = !!(extras && await extras.takeLiveMinutes(req.user.uid, seconds / 60));
+      if (!fromExtraMinutes) throw httpError(429, `Daily live-video limit reached (${limit} sessions, about 20 minutes). It resets at midnight in your timezone. You can buy extra live time.`);
+    }
     const token = RtcTokenBuilder.buildTokenWithUid(process.env.AGORA_APP_ID, process.env.AGORA_APP_CERT, channel, 0, rtcRole, seconds, seconds);
-    res.json({ appId: process.env.AGORA_APP_ID, channelName: channel, token, role: rtcRole === RtcRole.SUBSCRIBER ? 'viewer' : 'publisher', expiresIn: seconds, sessionsUsedToday: q.used, sessionsPerDay: limit });
+    const extraMinutesLeft = fromExtraMinutes && app.locals.extras ? await app.locals.extras.liveMinutesLeft(req.user.uid) : undefined;
+    res.json({ appId: process.env.AGORA_APP_ID, channelName: channel, token, role: rtcRole === RtcRole.SUBSCRIBER ? 'viewer' : 'publisher', expiresIn: seconds, sessionsUsedToday: Math.min(q.used, limit), sessionsPerDay: limit, fromExtraMinutes, extraMinutesLeft });
   }));
 
   // ---------- VIDEO / OFFLINE REVIVE ----------
-  app.post('/api/video/upload-analyze', auth, requirePro, upload.single('video'), wrap(async (req, res) => {
+  app.post('/api/video/upload-analyze', auth, requirePro, userLimiter(60), upload.single('video'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_VIDEO');
     await assertStorage(req.user.uid, req.file.size);
     const result = await callPythonAI(req.file.buffer, req.file.originalname, req.user.uid, req.body.categoryId);
@@ -173,7 +182,7 @@ module.exports = function register(app, core) {
   }));
 
   // ---------- FACES ----------
-  app.post('/api/faces/add', auth, requirePro, upload.single('face'), wrap(async (req, res) => {
+  app.post('/api/faces/add', auth, requirePro, userLimiter(60), upload.single('face'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_FACE');
     if (req.body.consent !== 'true' && req.body.consent !== true) throw httpError(400, 'Consent of the person is required');
     if (!req.body.name) throw httpError(400, 'name required');
@@ -183,8 +192,8 @@ module.exports = function register(app, core) {
     await bucket.file(dest).save(encryptBuffer(req.file.buffer, req.user.uid), { metadata: { contentType: 'application/octet-stream' } });
     await addUsage(req.user.uid, req.file.size);
     const ref = await db.collection('faces').add({
-      uid: req.user.uid, name: String(req.body.name).slice(0, 80), nameLower: String(req.body.name).trim().toLowerCase(), role: req.body.role || 'staff',
-      path: dest, size: req.file.size, consent: true, consentTimestamp: wt.utcExact, purpose: req.body.purpose || 'Staff attendance', created: wt.ts
+      uid: req.user.uid, name: String(req.body.name).slice(0, 80), nameLower: String(req.body.name).trim().toLowerCase(), role: String(req.body.role || 'staff').slice(0, 40),
+      path: dest, size: req.file.size, consent: true, consentTimestamp: wt.utcExact, purpose: String(req.body.purpose || 'Staff attendance').slice(0, 120), created: wt.ts
     });
     res.json({ success: true, id: ref.id });
   }));
@@ -196,7 +205,7 @@ module.exports = function register(app, core) {
     res.json({ count: snap.size, faces: snap.docs.map(d => ({ id: d.id, name: d.data().name, role: d.data().role, created: d.data().created })) });
   }));
 
-  app.post('/api/faces/search', auth, requirePro, upload.single('face'), wrap(async (req, res) => {
+  app.post('/api/faces/search', auth, requirePro, userLimiter(60), upload.single('face'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_FACE');
     const r = await callPythonAI(req.file.buffer, req.file.originalname, req.user.uid, 1);
     if (r.error) throw httpError(502, r.message);
@@ -234,31 +243,35 @@ module.exports = function register(app, core) {
     res.json({ date: req.params.date, start, end, totalSale: bills.reduce((s, b) => s + (b.amount || 0), 0), totalBills: bills.length, totalCustomers: bills.reduce((s, b) => s + (b.personCount || 1), 0), byCounter, clips: bills });
   }));
 
-  app.post('/api/report/export-zip', auth, wrap(async (req, res) => {
+  app.post('/api/report/export-zip', auth, userLimiter(20), wrap(async (req, res) => {
     const { date, timezone } = req.body || {};
     if (!date || !DATE_RE.test(date)) throw httpError(400, 'date (YYYY-MM-DD) required');
     const wt = getTime(timezone);
     const { bills } = await billsForDay(req.user.uid, date);
     const dest = `reports/${req.user.uid}/report_${date}_${wt.ts}.json`;
+    // Security fix (5 Dec 2026): the report holds customer names and amounts, so the download link now lasts
+    // only REPORT_LINK_MINUTES (was 7 days). The file stays private in the bucket and is removed with the account.
     await bucket.file(dest).save(Buffer.from(JSON.stringify({ exportedAt: wt.utcExact, date, count: bills.length, bills }, null, 2)), { metadata: { contentType: 'application/json' } });
-    const [url] = await bucket.file(dest).getSignedUrl({ action: 'read', expires: Date.now() + 7 * DAY_MS });
-    res.json({ success: true, downloadUrl: url, count: bills.length, expiresIn: '7 days' });
+    const REPORT_LINK_MINUTES = 15;
+    const [url] = await bucket.file(dest).getSignedUrl({ action: 'read', expires: Date.now() + REPORT_LINK_MINUTES * 60 * 1000 });
+    res.json({ success: true, downloadUrl: url, count: bills.length, expiresIn: `${REPORT_LINK_MINUTES} minutes` });
   }));
 
   // ---------- ALERTS / ANALYTICS ----------
-  app.post('/api/alert/register-token', auth, wrap(async (req, res) => {
-    if (!req.body.fcmToken) throw httpError(400, 'fcmToken required');
+  app.post('/api/alert/register-token', auth, userLimiter(30), wrap(async (req, res) => {
+    // Security review 5 Dec 2026: a push token has a sane length (the list in the user record cannot grow without end).
+    if (!req.body.fcmToken || String(req.body.fcmToken).length > 512) throw httpError(400, 'fcmToken required');
     await db.collection('users').doc(req.user.uid).set({ fcmTokens: FV.arrayUnion(String(req.body.fcmToken)) }, { merge: true });
     res.json({ success: true });
   }));
 
-  app.post('/api/alert/send', auth, wrap(async (req, res) => {
+  app.post('/api/alert/send', auth, userLimiter(120), wrap(async (req, res) => {
     const b = req.body || {}, wt = getTime(b.timezone);
-    const alertData = { alertId: 'alert_' + wt.ts, userUid: req.user.uid, cameraId: b.cameraId || null, alertType: b.alertType || 'Intrusion', message: b.message || 'Detected', created: wt.ts, createdAtExact: wt.utcExact, beforeExact: wt.beforeExact, afterExact: wt.afterExact };
+    const alertData = { alertId: 'alert_' + wt.ts, userUid: req.user.uid, cameraId: b.cameraId ? String(b.cameraId).slice(0, 100) : null, alertType: String(b.alertType || 'Intrusion').slice(0, 40), message: String(b.message || 'Detected').slice(0, 300), created: wt.ts, createdAtExact: wt.utcExact, beforeExact: wt.beforeExact, afterExact: wt.afterExact };
     await db.collection('alerts').add(alertData);
     try {
       const tokens = ((await db.collection('users').doc(req.user.uid).get()).data() || {}).fcmTokens || [];
-      if (tokens.length) await admin.messaging().sendEachForMulticast({ tokens, notification: { title: alertData.alertType, body: alertData.message } });
+      await sendPush(req.user.uid, tokens, { title: alertData.alertType, body: alertData.message });
     } catch (e) { console.warn('push failed:', e.message); }
     res.json({ success: true, alert: alertData });
   }));
@@ -298,6 +311,11 @@ module.exports = function register(app, core) {
     const uid = req.user.uid;
     const u = (await db.collection('users').doc(uid).get()).data() || {};
     if (!u.uid || u.deleteRequestedAt) throw httpError(403, 'Account is not active');
+    // 5 Dec 2026: free people counting (no plan) is limited per day (FREE_FRAMES_DAILY, default 100). Paid: hourly limit only.
+    if (!planActive(u)) {
+      const fq = await takeDaily(uid, 'free_frame', envInt('FREE_FRAMES_DAILY', 100), u.timezone);
+      if (!fq.allowed) throw httpError(429, 'Free people counting limit for today reached. It resets at midnight in your timezone, or start a plan.');
+    }
     const r = await callPythonAI(req.file.buffer, req.file.originalname || 'frame.jpg', uid, 1);
     if (r.error) throw httpError(502, r.message);
     const dets = r.detections || [];

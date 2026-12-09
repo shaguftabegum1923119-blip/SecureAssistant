@@ -5,7 +5,15 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "check": "node --check index.js && node --check core.js && node --check b2Storage.js && node --check routes-account.js && node --check routes-cameras.js && node --check routes-money.js && node --check routes-play.js && node --check routes-facematch.js && node --check routes-watch.js && node --check routes-attendance.js && node --check routes-wahab.js && node --check routes-help.js && node --check routes-agent.js && node --check routes-dvr.js && node --check routes-owner.js && node --check routes-pdf.js && node --check cron.js && node --check staticData.js"
+    "test:retention": "node --test test-retention.js",
+    "test:ai": "node --test test-ai.js test-ai2.js",
+    "test:routes": "node --test test-routes.js",
+    "test:dvr": "node --test test-dvr.js",
+    "test:pricing": "node --test test-pricing.js",
+    "test:play": "node --test test-play.js",
+    "test": "node --test test-retention.js test-ai.js test-ai2.js test-routes.js test-dvr.js test-pricing.js test-play.js",
+    "load": "node load-test.js",
+    "check": "node --check index.js && node --check core.js && node --check log.js && node --check test-routes.js && node --check load-test.js && node --check test-support/fakes.js && node --check test-support/mock-dvr.js && node --check test-dvr.js && node --check test-pricing.js && node --check playVerify.js && node --check test-play.js && node --check dvr-bridge.js &&node --check retention.js && node --check test-retention.js && node --check aiRules.js && node --check test-ai.js && node --check test-ai2.js && node --check aiPricing.js && node --check aiRouter.js && node --check aiGuard.js && node --check aiLedger.js && node --check chatCrypto.js && node --check migrate-chat-encryption.js && node --check routes-extras.js &&node --check b2Storage.js && node --check routes-account.js && node --check routes-cameras.js && node --check routes-money.js && node --check routes-play.js && node --check routes-facematch.js && node --check routes-watch.js && node --check routes-attendance.js && node --check routes-wahab.js && node --check routes-help.js && node --check routes-agent.js && node --check routes-dvr.js && node --check routes-owner.js && node --check routes-pdf.js && node --check cron.js && node --check staticData.js"
   },
   "engines": {
     "node": ">=18"

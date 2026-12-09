@@ -98,7 +98,8 @@ async function call(method, route, { body, form, headers = {}, auth = false, tim
     r = await call('GET', '/api/settings/alerts', { auth: true });
     record('Alert settings', r.status === 200 && r.data && r.data.settings, `status ${r.status}`);
     r = await call('GET', '/api/storage/status', { auth: true });
-    record('Storage status: 5 GB free', r.status === 200 && r.data && r.data.limit === 5 * 1024 * 1024 * 1024, r.data ? `limit=${r.data.limit}` : `status ${r.status}`);
+    // Free 5 GB is given once per verified phone: a test account without a phone (or with a used phone) has 0.
+    record('Storage status: 5 GB free or 0 (once per phone)', r.status === 200 && r.data && [0, 5 * 1024 * 1024 * 1024].includes(r.data.limit), r.data ? `limit=${r.data.limit}` : `status ${r.status}`);
     r = await call('GET', '/api/alert/list', { auth: true });
     record('Alert list', r.status === 200, `status ${r.status} ${(r.data && r.data.error) || ''}`);
 

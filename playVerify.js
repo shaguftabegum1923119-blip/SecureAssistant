@@ -1,0 +1,134 @@
+'use strict';
+// Google Play purchase check for POST /api/play/verify (owner-approved 5 Dec 2026, backend copy only).
+// No extra package: the Google service-account login (OAuth2 JWT, RS256) is signed with Node's crypto.
+// Server-side credentials come ONLY from environment variables (names, never values):
+//   PLAY_SERVICE_ACCOUNT_BASE64  the Play Console API service account JSON, base64 (or PLAY_SERVICE_ACCOUNT = raw JSON)
+//   PLAY_PACKAGE_NAME            the app id (default secure.assistant)
+// Nothing here logs a token, a key or a purchase token.
+const crypto = require('crypto');
+
+const SCOPE = 'https://www.googleapis.com/auth/androidpublisher';
+const TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const API = 'https://androidpublisher.googleapis.com/androidpublisher/v3/applications';
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// The 44 products of docs/PLAY_BILLING_PLAN.md.
+const PLAN_RE = /^cameras_([1-9]|1[0-9]|20)_(monthly|yearly)$/;
+const PACK_RE = /^storage_(10|50|100|500)gb_30d$/;
+// Play purchase tokens are long strings of letters, digits, dots, dashes and underscores.
+const TOKEN_RE = /^[A-Za-z0-9._\-:]{10,4096}$/;
+
+function parseProduct(productId) {
+  const id = String(productId || '');
+  const p = PLAN_RE.exec(id);
+  if (p) return { kind: 'plan', id, count: Number(p[1]), billingType: p[2] };
+  const s = PACK_RE.exec(id);
+  if (s) return { kind: 'pack', id, gb: Number(s[1]) };
+  return null;
+}
+const validToken = t => typeof t === 'string' && TOKEN_RE.test(t);
+// The purchase record id: a one-way code of the token (the token itself is kept only inside the record).
+const tokenKey = t => crypto.createHash('sha256').update('play:' + t).digest('hex');
+
+function loadServiceAccount(env) {
+  try {
+    let raw = env.PLAY_SERVICE_ACCOUNT_BASE64 ? Buffer.from(env.PLAY_SERVICE_ACCOUNT_BASE64, 'base64').toString('utf8') : (env.PLAY_SERVICE_ACCOUNT || '');
+    raw = raw.trim();
+    if (!raw.startsWith('{')) return null;
+    const sa = JSON.parse(raw);
+    if (!sa.client_email || !sa.private_key) return null;
+    return { email: sa.client_email, key: String(sa.private_key).replace(/\\n/g, '\n') };
+  } catch (e) { return null; }
+}
+
+const b64url = buf => Buffer.from(buf).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+function signedJwt(sa, nowMs) {
+  const iat = Math.floor(nowMs / 1000);
+  const head = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const body = b64url(JSON.stringify({ iss: sa.email, scope: SCOPE, aud: TOKEN_URL, iat, exp: iat + 3600 }));
+  const sig = crypto.createSign('RSA-SHA256').update(head + '.' + body).sign(sa.key);
+  return head + '.' + body + '.' + b64url(sig);
+}
+
+function apiError(status, code) { const e = new Error('Google Play API ' + status); e.playStatus = status; e.code = code; return e; }
+
+// deps: { fetchFn(url, opts), env, now() }. Everything goes through fetchFn, so tests can mock Google.
+function createPlayApi({ fetchFn, env = process.env, now = () => Date.now() }) {
+  let cached = null; // { token, exp }
+  const pkg = () => env.PLAY_PACKAGE_NAME || 'secure.assistant';
+
+  async function accessToken() {
+    if (cached && cached.exp - 60000 > now()) return cached.token;
+    const sa = loadServiceAccount(env);
+    if (!sa) throw apiError(503, 'NOT_CONFIGURED');
+    const r = await fetchFn(TOKEN_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') + '&assertion=' + signedJwt(sa, now())
+    });
+    if (!r.ok) throw apiError(502, 'GOOGLE_LOGIN_FAILED');
+    const out = await r.json();
+    if (!out || !out.access_token) throw apiError(502, 'GOOGLE_LOGIN_FAILED');
+    cached = { token: out.access_token, exp: now() + (Number(out.expires_in) || 3600) * 1000 };
+    return cached.token;
+  }
+  async function call(method, url, body) {
+    const r = await fetchFn(url, {
+      method,
+      headers: { authorization: 'Bearer ' + await accessToken(), ...(body ? { 'content-type': 'application/json' } : {}) },
+      ...(body ? { body: JSON.stringify(body) } : {})
+    });
+    if (r.status === 404 || r.status === 410) throw apiError(404, 'PURCHASE_NOT_FOUND');
+    if (!r.ok) throw apiError(502, 'GOOGLE_ERROR');
+    const text = typeof r.text === 'function' ? await r.text() : JSON.stringify(await r.json());
+    return text ? JSON.parse(text) : {};
+  }
+  const enc = encodeURIComponent;
+  return {
+    ready: () => !!loadServiceAccount(env),
+    getSubscription: token => call('GET', `${API}/${enc(pkg())}/purchases/subscriptionsv2/tokens/${enc(token)}`),
+    getProduct: (productId, token) => call('GET', `${API}/${enc(pkg())}/purchases/products/${enc(productId)}/tokens/${enc(token)}`),
+    acknowledgeSubscription: (productId, token) => call('POST', `${API}/${enc(pkg())}/purchases/subscriptions/${enc(productId)}/tokens/${enc(token)}:acknowledge`, {}),
+    acknowledgeProduct: (productId, token) => call('POST', `${API}/${enc(pkg())}/purchases/products/${enc(productId)}/tokens/${enc(token)}:acknowledge`, {})
+  };
+}
+
+// ---------- pure decisions from Google's answer (tested directly) ----------
+// subscriptionsv2: subscriptionState + lineItems[{ productId, expiryTime, autoRenewingPlan{ autoRenewEnabled } }]
+function subscriptionDecision(sub, productId, nowMs) {
+  const items = Array.isArray(sub && sub.lineItems) ? sub.lineItems : [];
+  const item = items.find(li => li && li.productId === productId);
+  if (!item) return { action: 'refuse', status: 409, code: 'PRODUCT_MISMATCH', message: 'This purchase is for a different plan.' };
+  const expiry = Date.parse(item.expiryTime || '') || 0;
+  const autoRenew = !!(item.autoRenewingPlan && item.autoRenewingPlan.autoRenewEnabled);
+  const needsAck = sub.acknowledgementState === 'ACKNOWLEDGEMENT_STATE_PENDING';
+  const test = !!sub.testPurchase;
+  switch (sub.subscriptionState) {
+    case 'SUBSCRIPTION_STATE_ACTIVE':
+    case 'SUBSCRIPTION_STATE_IN_GRACE_PERIOD':
+      return expiry > nowMs ? { action: 'grant', expiry, autoRenew, needsAck, test } : { action: 'revoke', expiry, test };
+    case 'SUBSCRIPTION_STATE_CANCELED': // auto-renew turned off: usable until the paid period ends
+      return expiry > nowMs ? { action: 'grant', expiry, autoRenew: false, needsAck, test } : { action: 'revoke', expiry, test };
+    case 'SUBSCRIPTION_STATE_PENDING':
+      return { action: 'refuse', status: 409, code: 'PENDING', message: 'The payment is still pending. The plan starts when Google Play confirms it.' };
+    case 'SUBSCRIPTION_STATE_ON_HOLD':
+    case 'SUBSCRIPTION_STATE_PAUSED':
+    case 'SUBSCRIPTION_STATE_EXPIRED':
+    case 'SUBSCRIPTION_STATE_PENDING_PURCHASE_CANCELED':
+      return { action: 'revoke', expiry, test };
+    default:
+      return { action: 'refuse', status: 502, code: 'UNKNOWN_STATE', message: 'Google Play gave an unknown answer. Please try again later.' };
+  }
+}
+// products.get: purchaseState 0 purchased, 1 canceled, 2 pending; acknowledgementState 0 = not yet.
+function productDecision(p) {
+  const state = Number(p && p.purchaseState);
+  if (state === 0) return { action: 'grant', needsAck: Number(p.acknowledgementState) === 0, test: Number(p.purchaseType) === 0 };
+  if (state === 2) return { action: 'refuse', status: 409, code: 'PENDING', message: 'The payment is still pending. The pack starts when Google Play confirms it.' };
+  return { action: 'refuse', status: 410, code: 'CANCELED', message: 'This purchase was cancelled or refunded.' };
+}
+
+module.exports = {
+  DAY_MS, PLAN_RE, PACK_RE, TOKEN_URL, SCOPE, API,
+  parseProduct, validToken, tokenKey, loadServiceAccount, signedJwt, createPlayApi, subscriptionDecision, productDecision
+};

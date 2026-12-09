@@ -3,6 +3,7 @@
 // Files: index.js, core.js, b2Storage.js, routes-account.js, routes-cameras.js, routes-money.js, routes-play.js, routes-facematch.js, routes-watch.js, routes-attendance.js, routes-extras.js, routes-wahab.js, routes-help.js, routes-agent.js, routes-dvr.js, routes-owner.js, routes-pdf.js, cron.js, staticData.js, plus the folder legal/ with the 4 legal pages.
 const path = require('path');
 const core = require('./core');
+const { errorBody, log } = require('./log');
 const { PORT, clientIp, cors, express, helmet, multer, notifyOwner, rateLimit } = core;
 
 // ---------- APP + MIDDLEWARE ----------
@@ -18,14 +19,13 @@ const corsRules = cors({
       const allowed = (process.env.FRONTEND_URL || '').split(',').map(s => s.trim()).filter(Boolean);
       if (allowed.includes(origin)) return cb(null, true);
       const h = new URL(origin).hostname;
-      if (['.flutterflow.app', '.flutterflow.io'].some(s => h.endsWith(s))) return cb(null, true);
       if (h === 'localhost' || h === '127.0.0.1') return cb(null, true);
     } catch (e) { /* fall through */ }
     return cb(new Error('CORS blocked'));
   },
   credentials: true
 });
-// The pages this backend serves itself (/owner and /paytest) call the API from the same address, so they skip the CORS check.
+// The pages this backend serves itself (/owner) call the API from the same address, so they skip the CORS check.
 app.use((req, res, next) => {
   const o = req.headers.origin;
   if (o) {
@@ -43,6 +43,7 @@ app.use(rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 300,
   keyGenerator: clientIp,
+  message: { error: 'Too many requests - try again later', code: 'TOO_MANY' },
   skip: req => req.path === '/health' || req.path.startsWith('/api/cron/')
 }));
 
@@ -56,23 +57,32 @@ for (const file of ['./routes-account', './routes-cameras', './routes-money', '.
 }
 
 // ---------- ERRORS ----------
-app.use((req, res) => res.status(404).json({ error: 'Not found' }));
+// One format for every error answer: { error, code } (log.js errorBody). Logs are JSON lines without personal data.
+app.use((req, res) => res.status(404).json(errorBody(404, 'Not found')));
 app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
-  if (err instanceof multer.MulterError) return res.status(400).json({ error: 'Upload error: ' + err.message });
-  if (err.message === 'CORS blocked') return res.status(403).json({ error: 'CORS blocked (origin ' + (req.headers.origin || '-') + ', host ' + (req.headers.host || '-') + ')' });
+  if (err instanceof multer.MulterError) return res.status(400).json(errorBody(400, 'Upload error: ' + err.message));
+  // Security review 5 Dec 2026: the answer no longer echoes the origin and host headers back.
+  if (err.message === 'CORS blocked') return res.status(403).json(errorBody(403, 'This website is not allowed to call the server.'));
   const status = err.status || 500;
+  const where = req.route && req.route.path ? req.route.path : 'unknown route'; // pattern only, never the real address
+  const code = String(err.code || err.name || 'Error').replace(/[^A-Za-z0-9_./-]/g, '').slice(0, 60);
   if (status >= 500) {
-    console.error(err);
-    const where = req.route && req.route.path ? req.route.path : 'unknown route'; // pattern only, never the real address
-    notifyOwner('err:' + req.method + where, `Server error on ${req.method} ${where}: ${String(err.message).slice(0, 300)}`);
+    // The message is redacted by log(); the stack stays out of the log line.
+    log('error', 'server_error', { status, method: req.method, route: where, code, msg: err.message });
+    // BACKEND_TODO I4: the owner alert carries only fixed fields (status, method, route pattern, error code), never the
+    // error text, because an error text can contain an email, a phone number or other customer data.
+    notifyOwner('err:' + req.method + where, `Server error ${status} on ${req.method} ${where} (${code}). Details are in the server log.`);
   }
-  // 502 texts are written by this server (for example "AI timeout"), so they are safe to show
-  res.status(status).json({ error: status >= 500 && status !== 502 ? 'Internal error' : err.message });
+  // 502/503 texts are written by this server (for example "AI timeout"), so they are safe to show
+  res.status(status).json(errorBody(status, err.message));
 });
 
 process.on('unhandledRejection', e => {
-  console.error('unhandledRejection', e);
-  notifyOwner('unhandled', 'Unhandled error: ' + String(e && e.message).slice(0, 300));
+  const code = String((e && (e.code || e.name)) || 'Error').replace(/[^A-Za-z0-9_./-]/g, '').slice(0, 60);
+  log('error', 'unhandled_rejection', { code, msg: e && e.message });
+  notifyOwner('unhandled', `Unhandled error (${code}). Details are in the server log.`); // fixed text, no customer data
 });
 
-app.listen(PORT, '0.0.0.0', () => console.log('Secure Assistant V15 live on port ' + PORT));
+// Tests (test-routes.js) load this file with fake packages and use the app without opening a port.
+if (process.env.SA_TEST_NO_LISTEN === '1') module.exports = app;
+else app.listen(PORT, '0.0.0.0', () => console.log('Secure Assistant V15 live on port ' + PORT));

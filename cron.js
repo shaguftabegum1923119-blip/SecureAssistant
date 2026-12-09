@@ -2,16 +2,17 @@
 // Scheduled jobs called by cron-job.org with the X-CRON-SECRET header.
 module.exports = function register(app, core) {
   const {
-    BASE_BYTES, CRON_SECRET, DAY_MS,
+    CRON_SECRET, DAY_MS, VAULT_MASTER_SECRET,
     addUsage, admin, bucket, buildContext, checkStorageAlerts, clientIp, createAlert, db,
-    eraseUserData, httpError, localParts, notifyOwner, planActive, safeCompare, storagePackState, wrap
+    eraseUserData, freeBytesOf, httpError, limitOf, localParts, notifyOwner, planActive, retention, safeCompare,
+    sendPush, storagePackState, wrap
   } = core;
   const GRACE_MS = 8 * DAY_MS;
 
   function settleStoragePacks(u, now) {
     const packs = Array.isArray(u.storageExtraPacks) ? u.storageExtraPacks : [];
     const ended = packs.filter(p => p && p.expiresAt <= now);
-    const st = storagePackState(packs, now);
+    const st = storagePackState(packs, now, freeBytesOf(u));
     const reminders = [];
     const active = st.active.map(p => {
       if (p.expiresAt - now <= 3 * DAY_MS && !p.remindedAt) { reminders.push(p); return { ...p, remindedAt: now }; }
@@ -96,15 +97,88 @@ module.exports = function register(app, core) {
     res.json({ ok: true, sent, newUsers, paidCustomers, payments: paid.length, revenue, alerts, appErrors, feedback: fb.size, wrongAlerts });
   }));
 
+  // BACKEND_TODO I2/I3 (owner's decision 5 Dec 2026): recordings (video uploads and offline clips) are deleted
+  // 7 days after the plan ends, and ONLY after 3 warnings were recorded as sent (day 0, day 3, day 6).
+  // The rules live in retention.js (tested by test-retention.js). Renewing inside the 7 days cancels everything;
+  // an active storage pack also pauses it. Vault files (the free storage) are never touched here.
+  //
+  // SAFETY SWITCHES (both stay as they are until the owner approves):
+  // - Warnings are MOCKED: sendRecordingWarning only writes to recording_warning_outbox (no push, no SMS, no email).
+  // - Real deletion runs only when RECORDING_DELETION is "live". Otherwise the job reports "wouldDelete" counts.
+  const RECORDING_DELETE_LIVE = process.env.RECORDING_DELETION === 'live';
+  async function sendRecordingWarning(uid, n, text, deleteOn) {
+    await db.collection('recording_warning_outbox').add({ uid, warning: n, text, deleteOn, created: Date.now(), mocked: true });
+    return true;
+  }
+  // Owner plan 8 Dec 2026: delete ONLY the recordings above the customer's allowance, oldest first. The allowance that is
+  // valid now = the account's free bytes (the standing 5 GB, or 0 for an account without a verified phone) plus any
+  // storage pack that is still active. Data inside the allowance is never deleted. Vault files are never deleted.
+  async function deleteRecordingsOf(uid, userDoc) {
+    const u = userDoc || (await db.collection('users').doc(uid).get()).data() || {};
+    const now = Date.now();
+    const allowanceBytes = storagePackState(u.storageExtraPacks, now, freeBytesOf(u)).limitBytes;
+    const recordings = [];
+    for (const [col, field] of [['incidents', 'userUid'], ['offline_clips', 'uid']]) {
+      const snap = await db.collection(col).where(field, '==', uid).limit(5000).get();
+      for (const d of snap.docs) {
+        const x = d.data();
+        recordings.push({ col, ref: d.ref, path: x.path, size: x.size || 0, created: x.created || x.uploadedAt || x.createdAt || 0 });
+      }
+    }
+    const plan = retention.planRecordingDeletion({ usedBytes: u.storageUsed || 0, allowanceBytes, recordings });
+    let files = 0, bytes = 0;
+    for (const r of plan.toDelete) {
+      if (r.path) await bucket.file(r.path).delete().catch(() => {});
+      await r.ref.delete();
+      bytes += r.size; files++;
+    }
+    if (bytes) await addUsage(uid, -bytes);
+    return { files, bytes };
+  }
+  // BACKEND_TODO H backfill: accounts made before the "once per phone" rule keep their 5 GB, but their phone
+  // number is recorded as used, so a new account with the same number gets no second free 5 GB.
+  async function backfillFreeClaim(ud, u) {
+    if (u.freeBytes !== undefined || !u.phoneVerified || !u.phone) return false;
+    const ref = db.collection('free_storage_claims').doc(retention.phoneKey(u.phone, VAULT_MASTER_SECRET));
+    await db.runTransaction(async t => {
+      const c = await t.get(ref);
+      if (!c.exists) t.set(ref, { uid: ud.id, claimedAt: Date.now(), backfilled: true });
+      t.set(ud.ref, { freeBytes: freeBytesOf(u), freeClaimed: true }, { merge: true });
+    });
+    return true;
+  }
+
   app.post('/api/cron/storage-cleanup', requireCron, wrap(async (req, res) => {
-    let cleaned = 0, freedBytes = 0;
+    let cleaned = 0, freedBytes = 0, planEndedFiles = 0, backfilled = 0;
+    const rec = { warned: 0, warningFailed: 0, deleted: 0, wouldDelete: 0, wouldClean: 0, cleared: 0 };
     const packs = await processStoragePacks().catch(e => { console.error('storage packs failed:', e.message); return { ended: 0, reminded: 0, failed: true }; });
     const users = await db.collection('users').get();
+    const now = Date.now();
     for (const ud of users.docs) {
       const u = ud.data();
+      try { if (await backfillFreeClaim(ud, u)) backfilled++; } catch (e) { console.error('free claim backfill failed for user', ud.id, e.message); }
+      let step = 'none';
+      try {
+        const r = await retention.processUser(ud.id, u, {
+          now, hasActivePack: storagePackState(u.storageExtraPacks, now).active.length > 0,
+          sendWarning: sendRecordingWarning, deleteRecordings: deleteRecordingsOf,
+          saveState: (uid, patch) => ud.ref.set(patch, { merge: true }), deleteLive: RECORDING_DELETE_LIVE
+        });
+        step = r.result;
+        if (r.result === 'warned') rec.warned++;
+        else if (r.result === 'warning-failed') rec.warningFailed++;
+        else if (r.result === 'would-delete') rec.wouldDelete++;
+        else if (r.result === 'cleared') rec.cleared++;
+        else if (r.result === 'deleted') { rec.deleted++; planEndedFiles += r.files; freedBytes += r.bytes; if (r.files) continue; }
+      } catch (e) { console.error('plan-ended cleanup failed for user', ud.id, e.message); }
+      // A customer whose plan ended is in the warning period: warnings come first, the step above handles them.
+      if (['waiting', 'warned', 'warning-failed', 'would-delete'].includes(step)) continue;
       let used = u.storageUsed || 0;
-      const limit = u.storageLimit || BASE_BYTES;
-      if (used <= limit) continue;
+      const limit = limitOf(u);
+      if (used <= limit) continue; // inside the allowance: nothing is ever deleted
+      // Recordings above the allowance (for example an extra pack ended) go oldest first, but only when real deletion
+      // is switched on (RECORDING_DELETION=live). Until then they are only counted.
+      if (!RECORDING_DELETE_LIVE) { rec.wouldClean++; continue; }
       try {
         const snap = await db.collection('incidents').where('userUid', '==', ud.id).orderBy('created', 'asc').limit(25).get();
         for (const d of snap.docs) {
@@ -119,7 +193,12 @@ module.exports = function register(app, core) {
         }
       } catch (e) { console.error('cleanup failed for user', ud.id, e.message); }
     }
-    res.json({ ok: true, cleaned, freedBytes, packs });
+    // Play subscriptions that end within 2 days: ask Google whether they renewed, were cancelled or expired.
+    const playCheck = app.locals.play
+      ? await app.locals.play.refreshPlaySubscriptions(now).catch(e => { console.error('play refresh failed:', e.message); return { failed: true }; })
+      : null;
+    if (rec.warningFailed) notifyOwner('recording-warning-failed', `Recording warnings: ${rec.warningFailed} could not be sent; deletion is blocked for those accounts until they are sent.`, 6 * 60 * 60 * 1000);
+    res.json({ ok: true, cleaned, freedBytes, planEndedFiles, packs, recordings: { ...rec, deleteLive: RECORDING_DELETE_LIVE }, backfilled, playCheck });
   }));
 
   // Removes expired short-lived records: the position notes of the Watch tools (watch_state, 2 days)
@@ -143,12 +222,16 @@ module.exports = function register(app, core) {
 
   app.post('/api/cron/process-deletions', requireCron, wrap(async (req, res) => {
     const snap = await db.collection('users').where('deletionStatus', '==', 'pending').limit(20).get();
-    let done = 0;
+    let done = 0, late = 0;
     for (const d of snap.docs) {
-      if (Date.now() - (d.data().deleteRequestedAt || 0) < 10 * 60 * 1000) continue;
+      const chk = retention.deletionCheck(d.data().deleteRequestedAt, Date.now());
+      if (chk.tooNew) continue;
+      if (chk.late) late++;
       try { await eraseUserData(d.id); done++; } catch (e) { console.error('retry erase failed for', d.id, e.message); }
     }
-    res.json({ ok: true, pending: snap.size, completed: done });
+    // BACKEND_TODO I1: warn the owner before the 7-day promise is broken. Counts only, no personal data.
+    if (late) notifyOwner('deletion-late', `Account deletion: ${late} request(s) are older than 6 days and still pending. Check the server logs.`, 6 * 60 * 60 * 1000);
+    res.json({ ok: true, pending: snap.size, completed: done, late });
   }));
 
   function buildReportText(data) {
@@ -181,7 +264,7 @@ module.exports = function register(app, core) {
         await db.collection('daily_reports').add({ uid: doc.id, slot, summary, data, created: now });
         await doc.ref.set({ lastReportSlot: slot }, { merge: true });
         const tokens = u.fcmTokens || [];
-        if (tokens.length) await admin.messaging().sendEachForMulticast({ tokens, notification: { title: 'Secure Assistant report', body: summary } }).catch(e => console.warn('push failed:', e.message));
+        await sendPush(doc.id, tokens, { title: 'Secure Assistant report', body: summary });
         sent++;
       } catch (e) { console.error('daily report failed for', doc.id, e.message); }
     }

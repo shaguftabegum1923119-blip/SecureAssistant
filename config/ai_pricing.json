@@ -1,0 +1,54 @@
+{
+  "_note": "Editable. USD per 1M tokens. Checked on 7 Dec 2026 against the providers' official pricing pages (platform.claude.com/docs/en/about-claude/pricing and aistudio.google.com/docs/pricing). Check again before going live. Model IDs can be overridden with the env variables ANTHROPIC_MODEL_HAIKU, ANTHROPIC_MODEL_SONNET and GEMINI_MODEL.",
+  "models": {
+    "haiku": {
+      "id": "claude-haiku-5-5",
+      "inputPerM": 0.1,
+      "outputPerM": 0.5,
+      "longPromptTokens": 100000,
+      "longInputPerM": 0.5,
+      "longOutputPerM": 2.5
+    },
+    "sonnet": {
+      "id": "claude-sonnet-5-5",
+      "inputPerM": 2.0,
+      "outputPerM": 10.0
+    },
+    "gemini": {
+      "id": "gemini-3.5-flash-lite",
+      "inputPerM": 0.3,
+      "outputPerM": 2.5
+    }
+  },
+  "search": {
+    "gemini": {
+      "freeMonthly": 5000,
+      "perThousandUsd": 14,
+      "monthlyLimit": 5000,
+      "dailyLimit": 1500
+    },
+    "claudeWebSearchPerThousandUsd": 10,
+    "claudeWebSearchEnabled": false
+  },
+  "router": {
+    "sonnetInputChars": 600,
+    "longAnswerChars": 1200,
+    "lowConfidenceMarker": "[[ESCALATE]]"
+  },
+  "limits": {
+    "_note": "Owner plan of 8 Dec 2026. The limit is TOKEN COST, never a number of questions. Each customer has one monthly pool (monthlyShare of the plan price for 30 days) for Claude, Gemini and search together; a weekly slice (weeklyShare of the pool) keeps one week from using the whole month. Unused allowance is not carried over. Customers never see money amounts. Env overrides: AI_POOL_MONTHLY_SHARE, AI_POOL_WEEKLY_SHARE, AI_DAILY_BUDGET_USD, AI_MONTHLY_BUDGET_USD, AI_USD_INR.",
+    "monthlyShare": 0.25,
+    "weeklyShare": 0.4,
+    "budgetWarnShare": 0.8,
+    "planCostWarnShare": 0.25,
+    "maxInputChars": 2000,
+    "maxHistoryChars": 2400,
+    "maxOutputTokens": 600
+  },
+  "usdInr": 95,
+  "budgets": {
+    "_note": "Whole app, closed test. Env AI_DAILY_BUDGET_USD and AI_MONTHLY_BUDGET_USD override.",
+    "dailyUsd": 1,
+    "monthlyUsd": 10
+  }
+}
