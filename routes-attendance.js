@@ -11,7 +11,7 @@ const FormData = require('form-data');
 
 module.exports = function register(app, core) {
   const {
-    DAY_MS, PYTHON_AI_URL, PYTHON_SECRET, auth, db, decryptBuffer, envInt, fetch, httpError, localParts,
+    DAY_MS, PYTHON_AI_URL, PYTHON_SECRET, auth, clock12, db, decryptBuffer, envInt, fetch, httpError, localParts,
     recentDocs, requirePro, upload, userLimiter, wrap
   } = core;
 
@@ -53,7 +53,8 @@ module.exports = function register(app, core) {
   }
   const round3 = n => Math.round(n * 1000) / 1000;
   const cleanTz = tz => { const t = String(tz || 'UTC').slice(0, 60); try { new Intl.DateTimeFormat('en-GB', { timeZone: t }); return t; } catch (e) { return 'UTC'; } };
-  const clockText = (ms, tz) => { try { return new Date(ms).toLocaleTimeString('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit' }); } catch (e) { return new Date(ms).toISOString().slice(11, 16) + ' UTC'; } };
+  // 12-hour with AM / PM (the stored times stay numbers); core.clock12 falls back to UTC for a bad time zone.
+  const clockText = (ms, tz) => clock12(ms, tz);
 
   // People added with consent, with their decrypted templates (kept only in memory for this request).
   async function loadPeople(uid, withTemplates) {

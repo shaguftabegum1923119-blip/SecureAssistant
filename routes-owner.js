@@ -172,7 +172,7 @@ function el(tag, cls, text) {
   return e;
 }
 function say(id, text, kind) { var m = $(id); m.textContent = text || ''; m.className = 'msg' + (kind ? ' ' + kind : ''); }
-function fmt(ms) { return ms ? new Date(ms).toLocaleString('en-IN') : ''; }
+function fmt(ms) { return ms ? new Date(ms).toLocaleString('en-IN', { hour12: true }) : ''; }
 function nice(s) { return String(s || '').split('_').join(' '); }
 
 async function signIn(email, password) {

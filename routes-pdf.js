@@ -3,7 +3,7 @@
 const PDFDocument = require('pdfkit');
 
 module.exports = function register(app, core) {
-  const { auth, requirePro, buildContext, wrap } = core;
+  const { auth, requirePro, buildContext, hour12Text, placeOf, stamp12, wrap } = core;
   const sum = o => Object.values(o || {}).reduce((a, n) => a + n, 0);
 
   app.get('/api/report/pdf', auth, requirePro, wrap(async (req, res) => {
@@ -24,14 +24,17 @@ module.exports = function register(app, core) {
 
     doc.fontSize(20).text('Secure Assistant - Report', { align: 'left' });
     doc.moveDown(0.3);
-    doc.fontSize(10).fillColor('#555555').text(`Last ${days} day(s) - timezone ${data.timezone} - created ${new Date().toISOString()}`);
+    // The place name from Settings > My place (only when the PDF's built-in font can draw it; the report itself is in English).
+    const placeName = placeOf(req.userDoc).name;
+    if (placeName && /^[\x20-\x7e\xa0-\xff]+$/.test(placeName)) { doc.moveDown(0.3); doc.fontSize(13).text(placeName); }
+    doc.fontSize(10).fillColor('#555555').text(`Last ${days} day(s) - timezone ${data.timezone} - created ${stamp12(Date.now(), data.timezone)}`);
     doc.fillColor('#000000').moveDown();
 
     doc.fontSize(14).text('Summary');
     doc.fontSize(11);
     doc.text(`People counted (sampled): ${totalPeople}`);
     doc.text(`Vehicles counted (sampled): ${totalVehicles}`);
-    doc.text(`Busiest hour: ${peak && totalPeople > 0 ? peak[0] + ':00' : 'not enough data'}`);
+    doc.text(`Busiest hour: ${peak && totalPeople > 0 ? hour12Text(peak[0]) : 'not enough data'}`);
     doc.text(`Bills recorded: ${data.billsCount}`);
     doc.text(`Total sales: ${totalSales}`);
     doc.text(`Alerts: ${totalAlerts}`);

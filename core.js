@@ -87,8 +87,7 @@ function getPrice(count, billingType) {
 
 function getTime(tz) {
   const now = new Date();
-  let local;
-  try { local = now.toLocaleString('en-GB', { timeZone: tz || 'UTC' }); } catch (e) { local = now.toLocaleString('en-GB', { timeZone: 'UTC' }); }
+  const local = stamp12(now.getTime(), tz); // 12-hour with AM / PM, in the customer's own time zone
   return {
     ts: now.getTime(), utcExact: now.toISOString(), local,
     beforeExact: new Date(now.getTime() - 3 * 60 * 1000).toISOString(), // 3 min before
@@ -249,6 +248,7 @@ const HOLDER_ROUTES = {
   'GET /api/facematch/list': null, 'GET /api/facematch/:id/last-seen': null, 'POST /api/facematch/identify': null,
   'GET /api/attendance/today': null, 'GET /api/attendance/report': null,
   'GET /api/home/data': null, 'GET /api/user/full-box': null,
+  'GET /api/profile/place': null, // holders can SEE the place profile; only holder 1 (the owner) can change it (PUT is not listed = refused)
   // Abdul Wahab (each holder has their own private chat history) and the Emergency button
   'POST /api/wahab/chat': null, 'POST /api/chat': null, 'POST /api/chat/send': null, 'GET /api/chat/history': null,
   'DELETE /api/chat/history': null, 'DELETE /api/chat/:id': null, 'POST /api/wahab/feedback': null,
@@ -372,6 +372,27 @@ function localParts(ts, tz) {
   const p = Object.fromEntries(f.formatToParts(new Date(ts)).map(x => [x.type, x.value]));
   return { date: `${p.year}-${p.month}-${p.day}`, hour: parseInt(p.hour, 10) % 24, weekday: p.weekday };
 }
+// ---------- 12-hour clock text (every clock time the customer reads: reports, pushes, Wahab) ----------
+// The 24-hour number (0 to 23) is only used for storing and comparing. Text for the customer is always 12-hour with AM / PM.
+// hour12Text(21) = '9:00 PM', hour12Text(0, 5) = '12:05 AM'.
+function hour12Text(hour24, minute) {
+  const n = Math.trunc(Number(hour24));
+  const h = Number.isFinite(n) ? ((n % 24) + 24) % 24 : 0;
+  const m = Math.min(59, Math.max(0, Math.trunc(Number(minute)) || 0));
+  return `${h % 12 === 0 ? 12 : h % 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`;
+}
+// The wall clock of one moment (ms) in the customer's time zone, as numbers and as month text.
+function clockParts(ms, tz) {
+  const make = zone => new Intl.DateTimeFormat('en-GB', { timeZone: zone, year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' });
+  let f;
+  try { f = make(tz || 'UTC'); } catch (e) { f = make('UTC'); }
+  const p = Object.fromEntries(f.formatToParts(new Date(ms)).map(x => [x.type, x.value]));
+  return { year: parseInt(p.year, 10), month: p.month, day: parseInt(p.day, 10), hour: parseInt(p.hour, 10) % 24, minute: parseInt(p.minute, 10) };
+}
+// '9:05 PM' for one moment in the customer's time zone.
+function clock12(ms, tz) { const c = clockParts(ms, tz); return hour12Text(c.hour, c.minute); }
+// '10 Dec 2026, 9:05 PM'.
+function stamp12(ms, tz) { const c = clockParts(ms, tz); return `${c.day} ${c.month} ${c.year}, ${hour12Text(c.hour, c.minute)}`; }
 async function recentDocs(col, ownerField, uid, since, limit) {
   try {
     return (await db.collection(col).where(ownerField, '==', uid).where('created', '>=', since).limit(limit).get()).docs.map(d => d.data());
@@ -400,7 +421,7 @@ async function buildContext(uid, tz, days) {
   alerts.forEach(a => bump(alertsByType, a.alertType || 'Unknown', 1));
   // The ten newest alerts, so "did anything happen?" can be answered. No names: alerts never name a person.
   const recentAlerts = alerts.slice().sort((a, b) => (b.created || 0) - (a.created || 0)).slice(0, 10)
-    .map(a => ({ type: a.alertType || 'Unknown', at: a.createdAtExact || null, camera: a.cameraId || null, note: String(a.message || '').slice(0, 160) }));
+    .map(a => ({ type: a.alertType || 'Unknown', at: a.createdAtExact || null, atText: a.created ? stamp12(a.created, tz) : null, camera: a.cameraId || null, note: String(a.message || '').slice(0, 160) }));
   return { periodDays: days, timezone: tz || 'UTC', footfallSamples: ff.length, people, vehicles, billsCount: bills.length, sales, alertsByType, recentAlerts };
 }
 
@@ -588,6 +609,35 @@ function cleanOwnCategories(list) {
   }
   return out;
 }
+// ---------- My place (profile): four optional free-text fields ----------
+// name = place name, type = place type, team = team name, label = a short label (for example a house name).
+// Nothing is prefilled or hardcoded. Every field is optional; a filled field is 2 to 60 characters, plain text only (HTML is removed).
+const PLACE_FIELDS = { name: 'Place name', type: 'Place type', team: 'Team name', label: 'Short place label' };
+const PLACE_MIN = 2, PLACE_MAX = 60;
+function cleanPlaceText(v) {
+  let s = String(v === undefined || v === null ? '' : v).normalize('NFC');
+  s = s.replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, ' ').replace(/<!--[\s\S]*?-->/g, ' ').replace(/<[^>]*>/g, ' ').replace(/[<>]/g, ' ');
+  return s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+// Returns only the fields that were sent, cleaned. '' clears a field. A wrong length is a clear 400 error.
+function cleanPlaceInput(body) {
+  const out = {};
+  for (const key of Object.keys(PLACE_FIELDS)) {
+    if (!body || body[key] === undefined || body[key] === null) continue;
+    if (typeof body[key] !== 'string') throw httpError(400, `${PLACE_FIELDS[key]} must be text`);
+    const v = cleanPlaceText(body[key]);
+    const len = [...v].length;
+    if (len !== 0 && (len < PLACE_MIN || len > PLACE_MAX)) throw httpError(400, `${PLACE_FIELDS[key]} must be ${PLACE_MIN} to ${PLACE_MAX} characters`);
+    out[key] = v;
+  }
+  return out;
+}
+// What is saved on the account, always as four plain strings (empty when not set).
+function placeOf(u) {
+  const p = (u && u.myPlace) || {};
+  const get = k => (typeof p[k] === 'string' ? cleanPlaceText(p[k]).slice(0, 200) : '');
+  return { name: get('name'), type: get('type'), team: get('team'), label: get('label') };
+}
 function ownCategoriesOf(u) {
   if (u && Array.isArray(u.customCategories) && u.customCategories.length) return u.customCategories.filter(x => typeof x === 'string' && x);
   const one = String((u && u.customCategory) || '').trim();
@@ -595,7 +645,7 @@ function ownCategoriesOf(u) {
 }
 
 module.exports = {
-  cleanOwnCategories, ownCategoriesOf,
+  cleanOwnCategories, ownCategoriesOf, cleanPlaceText, cleanPlaceInput, placeOf, PLACE_MIN, PLACE_MAX,
   AGENTS, AI_TOOLS, ANTHROPIC_API_KEY, BASE_BYTES, BETA_TOOL_NAMES, CAMERA_METHODS, CATEGORIES, COMING_SOON_NAMES,
   COUNTRY_CODES, CRON_SECRET, DAY_MS, FV, GB_BYTES, LANGUAGES, LIVE_TOOL_NAMES, NO_REVOKE_CHECK, PORT, PYTHON_AI_URL,
   PYTHON_SECRET, REQUIRED_ENV, Razorpay, RtcRole, RtcTokenBuilder, STORAGE_PACK_DAYS, STORAGE_PLANS, VAULT_MASTER_SECRET,
@@ -603,7 +653,7 @@ module.exports = {
   checkStorageAlerts, claimFreeStorage, freeBytesOf, limitOf, percentOf, retention,
   aiRules, aiRouter, aiGuard, aiLedger, chatCrypto, sendPush, peekDaily, addDaily, aiSpentToday, globalAiSpentToday, recordAiCost, mockOwnerAlert, clientIp, cors, createAlert, crypto, dayKey, db, decryptBuffer, deleteWhere, emergencyFor,
   NOTIFY_TYPES, EMERGENCY_TYPES, alertCode, notifyOf, pushDecision, pushWord, pushWords,
-  encryptBuffer, encryptText, envInt, eraseUserData, express, fetch, fs, getPrice, HOLDER_PERMS, HOLDER_ROUTES, holderCan, holderLinkOf, MAX_APP_HOLDERS, planTotal, PRICE_NEVER_DROPS, getTime, helmet, httpError, localParts,
+  encryptBuffer, encryptText, envInt, eraseUserData, express, fetch, fs, getPrice, HOLDER_PERMS, HOLDER_ROUTES, holderCan, holderLinkOf, MAX_APP_HOLDERS, planTotal, PRICE_NEVER_DROPS, getTime, helmet, httpError, localParts, hour12Text, clock12, stamp12,
   missing, multer, notifyOwner, num, ownerNoticeTimes, path, planActive, publicCamera, rateLimit, razorpay, recentDocs,
   requirePro, safeCompare, sanitizeFilename, storagePackState, takeDaily, upload, userLimiter, vaultKey, wrap
 };

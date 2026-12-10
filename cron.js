@@ -4,7 +4,7 @@ module.exports = function register(app, core) {
   const {
     CRON_SECRET, DAY_MS, VAULT_MASTER_SECRET,
     addUsage, admin, bucket, buildContext, checkStorageAlerts, clientIp, createAlert, db,
-    eraseUserData, freeBytesOf, httpError, limitOf, localParts, notifyOwner, planActive, retention, safeCompare,
+    eraseUserData, freeBytesOf, hour12Text, httpError, limitOf, localParts, notifyOwner, placeOf, planActive, retention, safeCompare,
     sendPush, storagePackState, wrap
   } = core;
   const GRACE_MS = 8 * DAY_MS;
@@ -259,10 +259,12 @@ module.exports = function register(app, core) {
     if (!data.footfallSamples && !data.billsCount && !alerts) return 'No data in the last 24 hours. Keep your camera and person counting on.';
     const parts = [];
     if (people > 0) parts.push(`cameras counted ${people} ${words.who} (sampled)`);
-    if (peak && people > 0) parts.push(`busiest hour ${peak[0]}:00`);
+    if (peak && people > 0) parts.push(`busiest hour ${hour12Text(peak[0])}`);
     if (data.billsCount > 0) parts.push(`total sales ${Math.round(sale)}`);
     if (alerts > 0) parts.push(`${alerts} alerts`);
-    return (words.where ? `Your ${words.where}, last 24 hours: ` : 'Last 24 hours: ') + parts.join(', ') + '. Have a nice day.';
+    // The place name from Settings > My place comes first when the customer has set one.
+    const head = placeOf(u).name || (words.where ? `Your ${words.where}` : '');
+    return (head ? `${head}, last 24 hours: ` : 'Last 24 hours: ') + parts.join(', ') + '. Have a nice day.';
   }
 
   app.post('/api/cron/daily-report', requireCron, wrap(async (req, res) => {

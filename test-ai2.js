@@ -104,7 +104,10 @@ test('guard: there are no per-user question or Sonnet limits any more (owner pla
   assert.equal(lim.monthlyShare, 0.25);
   assert.equal(lim.weeklyShare, 0.4);
   assert.equal(lim.usdInr, 95);
-  assert.equal(lim.maxOutputTokens, 600);
+  assert.equal(lim.maxOutputTokens, 250, 'short answers by default');
+  assert.equal(lim.maxOutputTokensDetail, 700, 'a higher cap only for a detail request');
+  assert.equal(lim.maxHistoryChars, 1200);
+  assert.equal(lim.maxHistoryMessages, 6);
 });
 
 test('guard: whole-app budgets default to 1 dollar a day and 10 a month; 80 percent turns Sonnet off, 100 percent pauses', () => {

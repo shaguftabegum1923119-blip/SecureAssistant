@@ -3,8 +3,8 @@
 module.exports = function register(app, core) {
   const {
     AGENTS, AI_TOOLS, CATEGORIES, COUNTRY_CODES, LANGUAGES,
-    auth, authAdmin, chatCrypto, claimFreeStorage, cleanOwnCategories, clientIp, db, eraseUserData, freeBytesOf, FV, getTime, holderCan, holderLinkOf, HOLDER_PERMS, httpError, limitOf, MAX_APP_HOLDERS, notifyOwner,
-    num, percentOf, planActive, publicCamera, rateLimit, userLimiter, wrap
+    auth, authAdmin, chatCrypto, claimFreeStorage, cleanOwnCategories, cleanPlaceInput, clientIp, db, eraseUserData, freeBytesOf, FV, getTime, holderCan, holderLinkOf, HOLDER_PERMS, httpError, limitOf, MAX_APP_HOLDERS, notifyOwner,
+    num, percentOf, placeOf, planActive, publicCamera, rateLimit, userLimiter, wrap
   } = core;
 
   const PHONE_RE = /^\+[1-9]\d{7,14}$/;
@@ -130,6 +130,24 @@ module.exports = function register(app, core) {
     await db.collection('users').doc(selfUid).set(updates, { merge: true });
     if (updates.phoneVerified && !req.actor.isHolder) await tryClaim(selfUid, updates.phone);
     res.json({ success: true, user: publicUser((await db.collection('users').doc(selfUid).get()).data()) });
+  }));
+
+  // ---------- MY PLACE (Settings > My place) ----------
+  // Four optional free-text fields: place name, place type, team name and a short place label. Every login of the account can SEE
+  // them; only holder 1 (the main owner) can change them. A holder is refused by the route table in core.js (PUT is not listed there)
+  // and once more here. The data belongs to req.user.uid, which for a holder is the owner's account, so nobody can reach another account.
+  app.get('/api/profile/place', auth, userLimiter(120), wrap(async (req, res) => {
+    const u = (await db.collection('users').doc(req.user.uid).get()).data() || {};
+    res.json({ success: true, place: placeOf(u), canEdit: !(req.actor && req.actor.isHolder) });
+  }));
+
+  app.put('/api/profile/place', auth, userLimiter(60), wrap(async (req, res) => {
+    if (req.actor && req.actor.isHolder) throw Object.assign(httpError(403, 'Only the main owner can do this'), { apiCode: 'HOLDER_NOT_ALLOWED' });
+    const input = cleanPlaceInput(req.body || {}); // only the fields that were sent, cleaned (HTML removed, 2 to 60 characters)
+    const u = (await db.collection('users').doc(req.user.uid).get()).data() || {};
+    const place = { ...placeOf(u), ...input };
+    await db.collection('users').doc(req.user.uid).set({ myPlace: { ...place, updatedAt: Date.now() } }, { merge: true });
+    res.json({ success: true, place, canEdit: true });
   }));
 
   app.post('/api/feedback', auth, userLimiter(20), wrap(async (req, res) => {

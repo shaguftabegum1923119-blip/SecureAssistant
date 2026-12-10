@@ -21,8 +21,13 @@ function limits(env = process.env) {
     searchMonthly: pick('AI_SEARCH_MONTHLY_LIMIT', cfg.search.gemini.monthlyLimit, env),
     searchDaily: pick('AI_SEARCH_DAILY_LIMIT', cfg.search.gemini.dailyLimit, env),
     maxInputChars: numOrNull(cfg.limits.maxInputChars) || 2000,
-    maxHistoryChars: numOrNull(cfg.limits.maxHistoryChars) || 2400,
-    maxOutputTokens: numOrNull(cfg.limits.maxOutputTokens) || 600,
+    // Short by default: a low output cap, and a higher one only for a detail request (aiRouter.answerCap). The chat history sent to
+    // the model is small: the newest few messages, each cut short, and at most maxHistoryChars in all.
+    maxHistoryChars: numOrNull(cfg.limits.maxHistoryChars) || 1200,
+    maxHistoryMessages: numOrNull(cfg.limits.maxHistoryMessages) || 6,
+    maxHistoryMessageChars: numOrNull(cfg.limits.maxHistoryMessageChars) || 400,
+    maxOutputTokens: numOrNull(cfg.limits.maxOutputTokens) || 250,
+    maxOutputTokensDetail: numOrNull(cfg.limits.maxOutputTokensDetail) || 700,
     warnShare: numOrNull(cfg.limits.budgetWarnShare) || 0.8
   };
 }

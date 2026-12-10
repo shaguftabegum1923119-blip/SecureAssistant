@@ -42,8 +42,11 @@
     "budgetWarnShare": 0.8,
     "planCostWarnShare": 0.25,
     "maxInputChars": 2000,
-    "maxHistoryChars": 2400,
-    "maxOutputTokens": 600
+    "maxHistoryChars": 1200,
+    "maxHistoryMessages": 6,
+    "maxHistoryMessageChars": 400,
+    "maxOutputTokens": 250,
+    "maxOutputTokensDetail": 700
   },
   "usdInr": 95,
   "budgets": {

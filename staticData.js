@@ -117,9 +117,11 @@ const CATEGORIES = CATALOG.categories.map(c => ({
 
 // ---------- AI TOOLS ----------
 // Status words: live = works today, beta = built but not fully tested on real cameras (do not rely on it), coming_soon = not available.
+// Owner's rule (10 Dec 2026): every camera-based detection (4 intrusion, 5 loitering, 6 person down, 10 crowd, 11 unattended bag) stays beta.
+// Photo matching (1) and the selfie attendance (22) are live.
 const TOOL_STATUS = {
-  1: 'live', 2: 'coming_soon', 3: 'live', 4: 'beta', 5: 'live', 6: 'live', 7: 'coming_soon', 8: 'coming_soon',
-  9: 'live', 10: 'live', 11: 'live', 12: 'coming_soon', 13: 'coming_soon', 14: 'beta', 15: 'live', 16: 'live', 17: 'beta',
+  1: 'live', 2: 'coming_soon', 3: 'live', 4: 'beta', 5: 'beta', 6: 'beta', 7: 'coming_soon', 8: 'coming_soon',
+  9: 'live', 10: 'beta', 11: 'beta', 12: 'coming_soon', 13: 'coming_soon', 14: 'beta', 15: 'live', 16: 'live', 17: 'beta',
   18: 'beta', 19: 'beta', 20: 'live', 21: 'coming_soon', 22: 'live'
 };
 const AI_TOOLS = [

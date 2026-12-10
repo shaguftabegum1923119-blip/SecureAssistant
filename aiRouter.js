@@ -43,6 +43,27 @@ async function detectLiveInfo(message, callHaiku) {
   return { live: needsLiveInfo(m, false), source: 'keyword', usage: null };
 }
 
+// ---------- short by default, detail only when the customer clearly asks ----------
+// Answers are short (a low output-token cap) unless the message clearly asks for detail. The phrases are lower case. Latin phrases
+// are matched as whole words; phrases in other scripts are matched anywhere in the text. This covers English, Hinglish, Roman
+// Urdu / Telugu / Tamil and the main Indian scripts, also with common typing mistakes.
+const DETAIL_PHRASES = [
+  'detail', 'details', 'detailed', 'in detail', 'detail me', 'detail mein', 'detail main', 'detail se', 'deatil', 'detials', 'detial', 'in depth', 'in-depth',
+  'explain fully', 'explain in full', 'explain everything', 'explain properly', 'explain more', 'full explanation', 'full answer', 'full report',
+  'step by step', 'step-by-step', 'elaborate', 'long answer', 'tell me more', 'tell me everything', 'all about',
+  'vistar', 'vistaar', 'vistar se', 'vistaar se', 'poori jaankari', 'puri jankari', 'poori jankari', 'puri jaankari', 'pura samjhao', 'poora samjhao',
+  'puri tarah samjhao', 'sab kuch batao', 'sab batao', 'tafseel', 'tafsil', 'tafseel se', 'tafsil se', 'mufassal',
+  'vivaramga', 'vivarangaa', 'virivaaga', 'virivaga', 'vilakkamaga', 'vilakkamaaga', 'vishadamaayi', 'vivaravaagi', 'bistarito', 'bistarit',
+  'विस्तार', 'विस्तृत', 'पूरी जानकारी', 'पूरा समझाओ', 'पूरी तरह समझाओ', 'सविस्तर', 'तपशीलवार', 'विवरण',
+  'تفصیل', 'تفصیلی', 'বিস্তারিত', 'বিশদ', 'বিতংভাৱে', 'వివరంగా', 'విపులంగా', 'పూర్తి వివరాలు', 'விரிவாக', 'விளக்கமாக',
+  'ವಿವರವಾಗಿ', 'ವಿಸ್ತಾರವಾಗಿ', 'വിശദമായി', 'വിശദീകരിക്കൂ', 'વિગતવાર', 'વિસ્તારથી', 'ਵਿਸਥਾਰ', 'ਤਫ਼ਸੀਲ', 'ବିସ୍ତୃତ', 'ବିସ୍ତାରିତ'
+];
+const escapeRe = x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const DETAIL_RE = new RegExp(DETAIL_PHRASES.map(w => (/^[ -~]+$/.test(w) ? `(?<![a-z0-9])${escapeRe(w)}(?![a-z0-9])` : escapeRe(w))).join('|'), 'i');
+const wantsDetail = message => DETAIL_RE.test(String(message || '').normalize('NFC'));
+// The output-token cap of one answer: low by default, higher only for a detail request or the "Deep answer" action.
+const answerCap = (message, lim, deep) => ((deep || wantsDetail(message)) ? lim.maxOutputTokensDetail : lim.maxOutputTokens);
+
 // opts: { message, hasPhoto, deep (the "Deep answer" action), geminiReady, searchAllowed, sonnetAllowed, live }
 // live (true or false) is the answer of detectLiveInfo; when it is missing the keyword fallback is used.
 // Returns { plan, reason, escalated, live, searchSkipped }.
@@ -86,6 +107,6 @@ function postEscalation({ answerText, kind, message, hasPhoto, sonnetAllowed }) 
 const stripMarker = text => String(text || '').split(MARKER).join('').trim();
 
 // Added to the system prompt so Haiku can ask for help.
-const MARKER_RULE = `If you cannot answer reliably, reply with exactly ${MARKER} and nothing else.`;
+const MARKER_RULE = `Only if you really cannot give even a short useful answer or a clarifying question, reply with exactly ${MARKER} and nothing else (never for an ordinary question, and never just to say you do not know).`;
 
-module.exports = { MARKER, MARKER_RULE, LIVE_RE, LIVE_CHECK_SYSTEM, detectLiveInfo, needsLiveInfo, isSensitiveTopic, decide, postEscalation, stripMarker };
+module.exports = { MARKER, MARKER_RULE, LIVE_RE, DETAIL_PHRASES, wantsDetail, answerCap, LIVE_CHECK_SYSTEM, detectLiveInfo, needsLiveInfo, isSensitiveTopic, decide, postEscalation, stripMarker };

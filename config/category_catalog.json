@@ -19,11 +19,11 @@
   },
   "5": {
    "name": "Loitering Detection",
-   "status": "live"
+   "status": "beta"
   },
   "6": {
    "name": "Person Down Detection (Possible Fall)",
-   "status": "live"
+   "status": "beta"
   },
   "7": {
    "name": "Fire and Smoke Detection",
@@ -39,11 +39,11 @@
   },
   "10": {
    "name": "Crowd Detection",
-   "status": "live"
+   "status": "beta"
   },
   "11": {
    "name": "Unattended Baggage Detection",
-   "status": "live"
+   "status": "beta"
   },
   "12": {
    "name": "Audio Anomaly Scream Detection",
@@ -163,7 +163,7 @@
    "later": [
     8
    ],
-   "status": "live",
+   "status": "beta",
    "alerts": [
     "crowd",
     "unattended_baggage"
@@ -253,7 +253,7 @@
     21,
     13
    ],
-   "status": "live",
+   "status": "beta",
    "alerts": [
     "loitering",
     "crowd"
@@ -290,7 +290,7 @@
    "later": [
     2
    ],
-   "status": "live",
+   "status": "beta",
    "alerts": [
     "crowd",
     "unattended_baggage",
@@ -517,7 +517,7 @@
    "later": [
     12
    ],
-   "status": "live",
+   "status": "beta",
    "alerts": [
     "crowd",
     "unattended_baggage"
@@ -545,7 +545,7 @@
     16
    ],
    "later": [],
-   "status": "live",
+   "status": "beta",
    "alerts": [
     "crowd",
     "camera_offline"
