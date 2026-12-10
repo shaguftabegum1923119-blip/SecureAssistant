@@ -229,17 +229,73 @@ async function recordAiCost(uid, tz, inr) {
 
 const envInt = (name, fallback) => { const n = parseInt(process.env[name], 10); return Number.isFinite(n) && n > 0 ? n : fallback; };
 
+// ---------- App holders (people who log in to the same account) ----------
+// Holder 1 is the main owner. Up to 2 more people can be invited (3 in all). A holder logs in with their own login; the server
+// links that login to the owner's account (team_links/<holder login id>). From then on every request of the holder works on the
+// OWNER's data (req.user.uid is the owner's id) but only on the routes in HOLDER_ROUTES below. Everything else is refused
+// (default deny), so a route added later is closed to holders until it is listed here on purpose.
+// The owner can switch on extras for a holder: cameras (add and edit cameras, publish video), faces (add and delete people),
+// delete (delete cameras, recordings and other records), plan (see plan and storage details). All are off by default.
+const MAX_APP_HOLDERS = 3; // including the main owner
+const HOLDER_PERMS = ['cameras', 'faces', 'delete', 'plan'];
+const HOLDER_ROUTES = {
+  // see the cameras, alerts, reports, the daily summary and the people list
+  'GET /api/cameras/list': null, 'GET /api/cameras/methods': null, 'GET /api/camera/add-methods': null,
+  'POST /api/agora/token': null, // live view (a holder gets a viewer token only, unless the owner allowed "cameras")
+  'GET /api/alert/list': null, 'GET /api/alert/snapshot/:id': null, 'GET /api/settings/alerts': null, 'GET /api/settings/notifications': null,
+  'POST /api/alert/register-token': null, // this phone also gets the alert pushes
+  'GET /api/report/days': null, 'GET /api/report/summaries': null, 'GET /api/report/daily/:date': null, 'GET /api/analytics/summary': null,
+  'GET /api/watch/state/:cameraId': null, 'GET /api/offline/list': null,
+  'GET /api/facematch/list': null, 'GET /api/facematch/:id/last-seen': null, 'POST /api/facematch/identify': null,
+  'GET /api/attendance/today': null, 'GET /api/attendance/report': null,
+  'GET /api/home/data': null, 'GET /api/user/full-box': null,
+  // Abdul Wahab (each holder has their own private chat history) and the Emergency button
+  'POST /api/wahab/chat': null, 'POST /api/chat': null, 'POST /api/chat/send': null, 'GET /api/chat/history': null,
+  'DELETE /api/chat/history': null, 'DELETE /api/chat/:id': null, 'POST /api/wahab/feedback': null,
+  'POST /api/emergency/action': null,
+  // the holder's own details and leaving the account
+  'GET /api/team/me': null, 'GET /api/team/list': null, 'POST /api/team/leave': null,
+  'POST /api/auth/init-profile': null, 'POST /api/auth/update-profile': null, // these work on the holder's OWN record only
+  'POST /api/client-error': null, 'POST /api/feedback': null,
+  // extras the owner can switch on
+  'POST /api/cameras/add': 'cameras', 'POST /api/cameras/update/:id': 'cameras', 'POST /api/camera/generate-secure-code': 'cameras', 'POST /api/camera/verify-code': 'cameras',
+  'POST /api/facematch/enroll': 'faces', 'DELETE /api/facematch/:id': 'faces',
+  'DELETE /api/cameras/:id': 'delete', 'DELETE /api/offline/:id': 'delete', 'DELETE /api/watch/state/:cameraId': 'delete',
+  'DELETE /api/attendance/record/:id': 'delete', 'DELETE /api/attendance/person/:personId': 'delete', 'DELETE /api/vault/:hash': 'delete',
+  'GET /api/storage/status': 'plan', 'GET /api/extras/my': 'plan'
+};
+const holderCan = (req, perm) => !(req.actor && req.actor.isHolder) || (Array.isArray(req.actor.permissions) && req.actor.permissions.includes(perm));
+const holderLinkOf = async uid => {
+  const s = await db.collection('team_links').doc(uid).get();
+  const d = s.exists ? s.data() : null;
+  return d && d.ownerUid && d.ownerUid !== uid ? d : null;
+};
+
 // Deleted, disabled or logged-out-everywhere accounts are refused immediately (one extra Firebase lookup).
 // The two routes the camera phone calls every few minutes skip it to stay fast; they check the account themselves.
 const NO_REVOKE_CHECK = ['/api/analytics/frame', '/api/camera/heartbeat'];
 const auth = wrap(async (req, res, next) => {
   const h = req.headers.authorization || '';
   if (!h.startsWith('Bearer ')) throw httpError(401, 'Login required');
+  let dec;
   try {
     const checkRevoked = !NO_REVOKE_CHECK.some(p => req.originalUrl.startsWith(p));
-    const dec = await authAdmin.verifyIdToken(h.slice(7), checkRevoked);
-    req.user = { uid: dec.uid, email: dec.email || '', phone: dec.phone_number || '' };
+    dec = await authAdmin.verifyIdToken(h.slice(7), checkRevoked);
   } catch (e) { throw httpError(401, 'Session expired'); }
+  req.user = { uid: dec.uid, email: dec.email || '', phone: dec.phone_number || '', emailVerified: dec.email_verified === true };
+  req.actor = { uid: dec.uid, isHolder: false };
+  // A holder works on the owner's account. Removing the holder deletes the link, so the very next request is already refused.
+  const link = await holderLinkOf(dec.uid);
+  if (link) {
+    const key = `${req.method} ${(req.route && req.route.path) || req.path}`;
+    const need = Object.prototype.hasOwnProperty.call(HOLDER_ROUTES, key) ? HOLDER_ROUTES[key] : undefined;
+    const perms = (Array.isArray(link.permissions) ? link.permissions : []).filter(p => HOLDER_PERMS.includes(p));
+    if (need === undefined || (need !== null && !perms.includes(need))) {
+      throw Object.assign(httpError(403, 'Only the main owner can do this'), { apiCode: 'HOLDER_NOT_ALLOWED' });
+    }
+    req.actor = { uid: dec.uid, isHolder: true, holderId: link.holderId, ownerUid: link.ownerUid, permissions: perms, name: link.name || '' };
+    req.user = { ...req.user, uid: link.ownerUid };
+  }
   next();
 });
 
@@ -342,7 +398,10 @@ async function buildContext(uid, tz, days) {
   });
   bills.forEach(b => { const p = localParts(b.created, tz), a = b.amount || 0; bump(sales.byDay, p.date, a); bump(sales.byHour, p.hour, a); });
   alerts.forEach(a => bump(alertsByType, a.alertType || 'Unknown', 1));
-  return { periodDays: days, timezone: tz || 'UTC', footfallSamples: ff.length, people, vehicles, billsCount: bills.length, sales, alertsByType };
+  // The ten newest alerts, so "did anything happen?" can be answered. No names: alerts never name a person.
+  const recentAlerts = alerts.slice().sort((a, b) => (b.created || 0) - (a.created || 0)).slice(0, 10)
+    .map(a => ({ type: a.alertType || 'Unknown', at: a.createdAtExact || null, camera: a.cameraId || null, note: String(a.message || '').slice(0, 160) }));
+  return { periodDays: days, timezone: tz || 'UTC', footfallSamples: ff.length, people, vehicles, billsCount: bills.length, sales, alertsByType, recentAlerts };
 }
 
 // Messages for the owner only (problems and the daily summary). Free Telegram bot, optional:
@@ -370,10 +429,12 @@ async function notifyOwner(key, text, minGapMs = 30 * 60 * 1000) {
 // Sends a push to a customer's phones and removes the tokens that Firebase says are dead (app removed, token expired),
 // so they are not tried again. Never throws.
 const DEAD_TOKEN_CODES = ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token'];
-async function sendPush(uid, tokens, notification) {
+async function sendPush(uid, tokens, notification, options = {}) {
   if (!Array.isArray(tokens) || !tokens.length) return { sent: 0, removed: 0 };
   try {
-    const resp = await admin.messaging().sendEachForMulticast({ tokens, notification });
+    // options.high = urgent (a fall): delivered at once, also when the phone is resting.
+    const urgent = options.high ? { android: { priority: 'high' }, apns: { headers: { 'apns-priority': '10' } } } : {};
+    const resp = await admin.messaging().sendEachForMulticast({ tokens, notification, ...urgent });
     const dead = [];
     (resp && Array.isArray(resp.responses) ? resp.responses : []).forEach((r, i) => {
       if (r && !r.success && r.error && DEAD_TOKEN_CODES.includes(r.error.code)) dead.push(tokens[i]);
@@ -383,11 +444,72 @@ async function sendPush(uid, tokens, notification) {
   } catch (e) { console.warn('push failed:', e.message); return { sent: 0, removed: 0 }; }
 }
 
-async function createAlert(uid, u, { cameraId, alertType, message }) {
+// Alerts that are sent as urgent pushes (a person who may have fallen).
+const URGENT_ALERTS = new Set(['Person Down']);
+
+// ---- Notification settings (the customer chooses which alerts reach the phone, quiet hours and the daily summary) ----
+// Alert codes a customer may switch off. Emergency types can never be switched off and ignore quiet hours.
+const NOTIFY_TYPES = ['person_down', 'intrusion', 'loitering', 'crowd', 'unattended_baggage', 'camera_offline'];
+const EMERGENCY_TYPES = ['person_down'];
+const alertCode = t => String(t || '').trim().toLowerCase().replace(/[^a-z]+/g, '_').replace(/^_+|_+$/g, '');
+const hourOr = (v, d) => (Number.isInteger(v) && v >= 0 && v <= 23 ? v : d);
+function notifyOf(u) {
+  const s = (u && u.notifySettings) || {};
+  return {
+    mutedTypes: (Array.isArray(s.mutedTypes) ? s.mutedTypes : []).filter(c => NOTIFY_TYPES.includes(c) && !EMERGENCY_TYPES.includes(c)),
+    quietEnabled: s.quietEnabled === true, quietFrom: hourOr(s.quietFrom, 22), quietTo: hourOr(s.quietTo, 7),
+    dailySummary: s.dailySummary !== false && !(u && u.dailyReportEnabled === false),
+    summaryHour: hourOr(s.summaryHour, 21) // default 9 pm
+  };
+}
+const inHours = (hour, from, to) => from !== to && (from < to ? hour >= from && hour < to : hour >= from || hour < to);
+// Should this alert reach the phone as a push? (The alert is always saved in the alert list.)
+function pushDecision(u, alertType, now = Date.now()) {
+  const code = alertCode(alertType);
+  if (EMERGENCY_TYPES.includes(code)) return { send: true, code };
+  const n = notifyOf(u);
+  if (n.mutedTypes.includes(code)) return { send: false, reason: 'muted', code };
+  if (n.quietEnabled && inHours(localParts(now, u && u.timezone).hour, n.quietFrom, n.quietTo)) return { send: false, reason: 'quiet', code };
+  return { send: true, code };
+}
+// Push words by alert code in the customer's language (config/push_text.json, built from the app's translation files).
+const PUSH_TEXT = (() => { try { return require('./config/push_text.json'); } catch (e) { return {}; } })();
+function pushWord(lang, key) {
+  const l = String(lang || 'en');
+  return (PUSH_TEXT[l] && PUSH_TEXT[l][key]) || (PUSH_TEXT[l.split('-')[0]] && PUSH_TEXT[l.split('-')[0]][key]) || (PUSH_TEXT.en && PUSH_TEXT.en[key]) || '';
+}
+function pushWords(lang, alertType, message, cameraName) {
+  const code = alertCode(alertType);
+  const title = pushWord(lang, 'alert_type_' + code) || alertType;
+  const text = pushWord(lang, 'alert_msg_' + code) || message;
+  return { title, body: cameraName ? `${cameraName}: ${text}` : text };
+}
+// A Person Down alert may carry the camera picture of that moment. It is stored encrypted for ALERT_SNAPSHOT_DAYS days and only the
+// owner (and app holders) can open it. A picture bigger than the limit is skipped; the alert itself is never blocked.
+const ALERT_SNAPSHOT_DAYS = 7;
+const ALERT_SNAPSHOT_MAX_BYTES = 600 * 1024;
+async function createAlert(uid, u, { cameraId, alertType, message, snapshot }) {
   const wt = getTime(u.timezone);
-  const alertData = { alertId: 'alert_' + wt.ts, userUid: uid, cameraId: cameraId || null, alertType, message, created: wt.ts, createdAtExact: wt.utcExact, beforeExact: wt.beforeExact, afterExact: wt.afterExact, auto: true };
+  // The camera's name makes the alert useful at a glance ("Shop door: ..."). A missing camera never blocks the alert.
+  let cameraName = '';
+  if (cameraId) {
+    try {
+      const cam = await db.collection('cameras').doc(String(cameraId)).get();
+      if (cam.exists && cam.data().uid === uid) cameraName = String(cam.data().name || '').slice(0, 60);
+    } catch (e) { /* the alert is still sent */ }
+  }
+  const alertData = { alertId: 'alert_' + wt.ts, userUid: uid, cameraId: cameraId || null, ...(cameraName ? { cameraName } : {}), alertType, message, created: wt.ts, createdAtExact: wt.utcExact, beforeExact: wt.beforeExact, afterExact: wt.afterExact, auto: true };
+  if (Buffer.isBuffer(snapshot) && snapshot.length > 0 && snapshot.length <= ALERT_SNAPSHOT_MAX_BYTES) {
+    try {
+      const snapRef = await db.collection('alert_snapshots').add({ uid, created: wt.ts, expiresAt: new Date(Date.now() + ALERT_SNAPSHOT_DAYS * 86400000), data: encryptBuffer(snapshot, uid).toString('base64') });
+      alertData.snapshotId = snapRef.id;
+    } catch (e) { console.warn('alert snapshot not saved:', e.message); }
+  }
   await db.collection('alerts').add(alertData);
-  await sendPush(uid, u.fcmTokens || [], { title: alertType, body: message });
+  const decision = pushDecision(u, alertType, wt.ts);
+  if (decision.send) {
+    await sendPush(uid, u.fcmTokens || [], pushWords(u.language, alertType, message, cameraName), { high: URGENT_ALERTS.has(alertType) });
+  }
   return alertData;
 }
 
@@ -420,13 +542,21 @@ async function eraseUserData(uid) {
   for (const prefix of ['vault', 'faces', 'capsules', 'offline', 'reports']) {
     await bucket.deleteFiles({ prefix: `${prefix}/${uid}/`, force: true }).catch(e => console.warn('bucket cleanup', prefix, e.message));
   }
-  const targets = [['cameras', 'uid'], ['vault', 'uid'], ['faces', 'uid'], ['chats', 'uid'], ['billing_clips', 'uid'], ['offline_clips', 'uid'],
+  // People who log in to this account (app holders): their links end and their private chats go with the account.
+  try {
+    const links = await db.collection('team_links').where('ownerUid', '==', uid).get();
+    for (const l of links.docs) await deleteWhere('chats', 'uid', l.id).catch(() => {});
+  } catch (e) { console.warn('holder cleanup', e.message); }
+  const targets = [['team_links', 'ownerUid'], ['cameras', 'uid'], ['vault', 'uid'], ['faces', 'uid'], ['chats', 'uid'], ['billing_clips', 'uid'], ['offline_clips', 'uid'],
     ['footfall', 'uid'], ['alerts', 'userUid'], ['incidents', 'userUid'], ['team_holders', 'ownerUid'], ['team_staff', 'ownerUid'],
     ['secure_codes', 'uid'], ['share_links', 'uid'], ['daily_reports', 'uid'], ['emergencies', 'uid'], ['feedback', 'uid'],
     ['usage_daily', 'uid'], ['client_errors', 'uid'], ['watch_state', 'uid'],
     ['support_chats', 'uid'], ['support_tickets', 'uid'], ['pending_approvals', 'uid'], ['dvr_bridges', 'uid'],
+    ['alert_snapshots', 'uid'], // Person Down pictures (encrypted, 7 days)
+    ['face_events', 'uid'], // the last camera sighting of each person added with consent
     ['attendance', 'uid'], // attendance holds staff names; it must not wait for its 90-day expiry
     ['recording_warning_outbox', 'uid'],
+    ['wahab_reviews', 'uid'], // answers the customer chose to send for review (stored encrypted)
     ['ai_ledger', 'uid'], ['ai_totals', 'uid']]; // the AI usage rows of the customer (numbers only, no text)
   // free_storage_claims is NOT deleted on purpose: it holds only a one-way code of the phone number and the date,
   // so the free 5 GB is not given again to a new account with the same number (privacy page says so).
@@ -437,14 +567,43 @@ async function eraseUserData(uid) {
   await db.collection('users').doc(uid).delete(); // last, so a failed run stays 'pending' and the cron retries
 }
 
+// The customer's own categories: at most 5, each 2 to 40 letters/numbers (any language) with spaces and a few safe signs.
+// Old accounts kept one text in customCategory; ownCategoriesOf() reads both forms.
+const OWN_CATEGORY_MAX = 5;
+const OWN_CATEGORY_RE = /^[\p{L}\p{N}\p{M}][\p{L}\p{N}\p{M} &.,'\-/()]*$/u;
+function cleanOwnCategories(list) {
+  if (!Array.isArray(list)) throw httpError(400, 'customCategories must be a list');
+  if (list.length > OWN_CATEGORY_MAX) throw httpError(400, `You can add up to ${OWN_CATEGORY_MAX} own categories`);
+  const out = [];
+  const seen = new Set();
+  for (const raw of list) {
+    if (typeof raw !== 'string') throw httpError(400, 'Each own category must be text');
+    const v = raw.trim().replace(/\s+/g, ' ');
+    const len = [...v].length;
+    if (len < 2 || len > 40 || !OWN_CATEGORY_RE.test(v)) throw httpError(400, 'An own category must be 2 to 40 letters or numbers');
+    const key = v.toLowerCase().replace(/\s+/g, '');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(v);
+  }
+  return out;
+}
+function ownCategoriesOf(u) {
+  if (u && Array.isArray(u.customCategories) && u.customCategories.length) return u.customCategories.filter(x => typeof x === 'string' && x);
+  const one = String((u && u.customCategory) || '').trim();
+  return one ? [one] : [];
+}
+
 module.exports = {
+  cleanOwnCategories, ownCategoriesOf,
   AGENTS, AI_TOOLS, ANTHROPIC_API_KEY, BASE_BYTES, BETA_TOOL_NAMES, CAMERA_METHODS, CATEGORIES, COMING_SOON_NAMES,
   COUNTRY_CODES, CRON_SECRET, DAY_MS, FV, GB_BYTES, LANGUAGES, LIVE_TOOL_NAMES, NO_REVOKE_CHECK, PORT, PYTHON_AI_URL,
   PYTHON_SECRET, REQUIRED_ENV, Razorpay, RtcRole, RtcTokenBuilder, STORAGE_PACK_DAYS, STORAGE_PLANS, VAULT_MASTER_SECRET,
   addUsage, admin, assertStorage, auth, authAdmin, bucket, buildContext, bump, calcRate, cameraHealthStatus,
   checkStorageAlerts, claimFreeStorage, freeBytesOf, limitOf, percentOf, retention,
   aiRules, aiRouter, aiGuard, aiLedger, chatCrypto, sendPush, peekDaily, addDaily, aiSpentToday, globalAiSpentToday, recordAiCost, mockOwnerAlert, clientIp, cors, createAlert, crypto, dayKey, db, decryptBuffer, deleteWhere, emergencyFor,
-  encryptBuffer, encryptText, envInt, eraseUserData, express, fetch, fs, getPrice, planTotal, PRICE_NEVER_DROPS, getTime, helmet, httpError, localParts,
+  NOTIFY_TYPES, EMERGENCY_TYPES, alertCode, notifyOf, pushDecision, pushWord, pushWords,
+  encryptBuffer, encryptText, envInt, eraseUserData, express, fetch, fs, getPrice, HOLDER_PERMS, HOLDER_ROUTES, holderCan, holderLinkOf, MAX_APP_HOLDERS, planTotal, PRICE_NEVER_DROPS, getTime, helmet, httpError, localParts,
   missing, multer, notifyOwner, num, ownerNoticeTimes, path, planActive, publicCamera, rateLimit, razorpay, recentDocs,
   requirePro, safeCompare, sanitizeFilename, storagePackState, takeDaily, upload, userLimiter, vaultKey, wrap
 };

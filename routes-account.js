@@ -3,7 +3,7 @@
 module.exports = function register(app, core) {
   const {
     AGENTS, AI_TOOLS, CATEGORIES, COUNTRY_CODES, LANGUAGES,
-    auth, authAdmin, chatCrypto, claimFreeStorage, clientIp, db, eraseUserData, freeBytesOf, getTime, httpError, limitOf, notifyOwner,
+    auth, authAdmin, chatCrypto, claimFreeStorage, cleanOwnCategories, clientIp, db, eraseUserData, freeBytesOf, FV, getTime, holderCan, holderLinkOf, HOLDER_PERMS, httpError, limitOf, MAX_APP_HOLDERS, notifyOwner,
     num, percentOf, planActive, publicCamera, rateLimit, userLimiter, wrap
   } = core;
 
@@ -66,18 +66,20 @@ module.exports = function register(app, core) {
     } catch (e) { await authAdmin.deleteUser(user.uid).catch(() => {}); throw e; }
   }));
 
+  // A holder's own login has its own small profile (name, language, terms); it never touches the owner's account.
   app.post('/api/auth/init-profile', auth, wrap(async (req, res) => {
-    const ref = db.collection('users').doc(req.user.uid);
+    const selfUid = req.actor.uid;
+    const ref = db.collection('users').doc(selfUid);
     const snap = await ref.get();
     if (!snap.exists) {
-      await ref.set(buildUserDoc(req.user.uid, { ...req.body, email: req.user.email || (req.body || {}).email }, { phone: req.user.phone, phoneVerified: !!req.user.phone }));
-      if (req.user.phone) await tryClaim(req.user.uid, req.user.phone);
+      await ref.set(buildUserDoc(selfUid, { ...req.body, email: req.user.email || (req.body || {}).email }, { phone: req.user.phone, phoneVerified: !!req.user.phone }));
+      if (req.user.phone && !req.actor.isHolder) await tryClaim(selfUid, req.user.phone);
     }
     res.json({ success: true, user: publicUser((await ref.get()).data()) });
   }));
 
   app.post('/api/auth/update-profile', auth, wrap(async (req, res) => {
-    const b = req.body || {};
+    const b = req.body || {}, selfUid = req.actor.uid;
     const authUpdate = {}, updates = {};
     // Security review 5 Dec 2026: every field is checked and limited in length.
     if (b.name !== undefined) { const n = String(b.name).trim().slice(0, 100); updates.name = n; authUpdate.displayName = n || null; }
@@ -101,6 +103,14 @@ module.exports = function register(app, core) {
       try { new Intl.DateTimeFormat('en', { timeZone: tz }); } catch (e) { throw httpError(400, 'Invalid timezone'); }
       updates.timezone = tz;
     }
+    // The customer agreed to the Terms and the Privacy Policy: the version and the time are checked, nothing else is stored.
+    if (b.termsVersion !== undefined || b.termsAcceptedAt !== undefined) {
+      const v = String(b.termsVersion || '').trim();
+      if (!/^[0-9A-Za-z._-]{1,20}$/.test(v)) throw httpError(400, 'Invalid terms version');
+      const at = new Date(String(b.termsAcceptedAt || ''));
+      if (isNaN(at.getTime()) || at.getTime() < Date.UTC(2026, 0, 1) || at.getTime() > Date.now() + 10 * 60 * 1000) throw httpError(400, 'Invalid terms time');
+      updates.termsVersion = v; updates.termsAcceptedAt = at.toISOString();
+    }
     if (b.biometricLock !== undefined) updates.biometricLock = b.biometricLock === true || b.biometricLock === 'true';
     if (b.countryCode !== undefined) updates.countryCode = String(b.countryCode).split(' ')[0];
     if (b.countryIso !== undefined) updates.countryIso = String(b.countryIso).toUpperCase().slice(0, 2);
@@ -108,7 +118,7 @@ module.exports = function register(app, core) {
     if (!Object.keys(updates).length) throw httpError(400, 'No fields to update');
     if (Object.keys(authUpdate).length) {
       // The Firebase error text is never sent back (it can contain an email or internal details).
-      try { await authAdmin.updateUser(req.user.uid, authUpdate); }
+      try { await authAdmin.updateUser(selfUid, authUpdate); }
       catch (e) {
         const code = String(e.code || '');
         if (code === 'auth/email-already-exists') throw httpError(409, 'This email is already used by another account.');
@@ -117,9 +127,9 @@ module.exports = function register(app, core) {
       }
     }
     updates.updatedAt = Date.now();
-    await db.collection('users').doc(req.user.uid).set(updates, { merge: true });
-    if (updates.phoneVerified) await tryClaim(req.user.uid, updates.phone);
-    res.json({ success: true, user: publicUser((await db.collection('users').doc(req.user.uid).get()).data()) });
+    await db.collection('users').doc(selfUid).set(updates, { merge: true });
+    if (updates.phoneVerified && !req.actor.isHolder) await tryClaim(selfUid, updates.phone);
+    res.json({ success: true, user: publicUser((await db.collection('users').doc(selfUid).get()).data()) });
   }));
 
   app.post('/api/feedback', auth, userLimiter(20), wrap(async (req, res) => {
@@ -158,15 +168,45 @@ module.exports = function register(app, core) {
     res.json({ success: true });
   }));
 
+  // ---------- APP HOLDERS ----------
+  // Up to 3 people (the main owner and 2 more) log in to ONE account, each with their own login. The owner invites by phone
+  // number or email; the invited person logs in, sees the invitation and accepts it. Rules for what a holder may do are
+  // enforced in core.js (HOLDER_ROUTES, default deny); docs/APP_HOLDERS.md lists them.
+  const phoneNorm = v => { const d = String(v || '').replace(/\D/g, ''); return d ? '+' + d : ''; };
+  const holderOut = x => ({
+    id: x.id, name: x.name, phone: x.phone || '', email: x.email || '', role: 'App Holder', status: x.status || 'invited',
+    permissions: (Array.isArray(x.permissions) ? x.permissions : []).filter(p => HOLDER_PERMS.includes(p)), created: x.created || null, linkedAt: x.linkedAt || null
+  });
+  const ownerNameOf = async ownerUid => String(((await db.collection('users').doc(ownerUid).get()).data() || {}).name || '').slice(0, 80);
+
   app.get('/api/team/list', auth, wrap(async (req, res) => {
+    const ownerUid = req.user.uid;
     const [h, s] = await Promise.all([
-      db.collection('team_holders').where('ownerUid', '==', req.user.uid).get(),
-      db.collection('team_staff').where('ownerUid', '==', req.user.uid).get()
+      db.collection('team_holders').where('ownerUid', '==', ownerUid).get(),
+      db.collection('team_staff').where('ownerUid', '==', ownerUid).get()
     ]);
-    res.json({ holders: h.docs.map(d => ({ id: d.id, ...d.data() })), holdersLimit: 3, staff: s.docs.map(d => ({ id: d.id, ...d.data() })) });
+    const holders = h.docs.map(d => ({ id: d.id, ...d.data() }));
+    const base = { appHolders: { used: 1 + holders.length, max: MAX_APP_HOLDERS }, holdersLimit: MAX_APP_HOLDERS - 1, role: req.actor.isHolder ? 'holder' : 'owner', ownerName: await ownerNameOf(ownerUid) };
+    if (req.actor.isHolder) {
+      // A holder sees only their own entry and the names of the staff (no phone numbers, no other holder).
+      const me = holders.find(x => x.id === req.actor.holderId);
+      return res.json({ ...base, holders: me ? [holderOut(me)] : [], staff: s.docs.map(d => ({ id: d.id, name: d.data().name, role: d.data().role })) });
+    }
+    res.json({ ...base, holders: holders.map(holderOut), staff: s.docs.map(d => ({ id: d.id, ...d.data() })) });
   }));
+
+  // Who am I in this app: the main owner or a holder of somebody else's account.
+  app.get('/api/team/me', auth, wrap(async (req, res) => {
+    const ownerUid = req.user.uid;
+    const n = (await db.collection('team_holders').where('ownerUid', '==', ownerUid).get()).size;
+    res.json({
+      role: req.actor.isHolder ? 'holder' : 'owner', ownerName: req.actor.isHolder ? await ownerNameOf(ownerUid) : '',
+      holderId: req.actor.isHolder ? req.actor.holderId : null, permissions: req.actor.isHolder ? req.actor.permissions : HOLDER_PERMS,
+      appHolders: { used: 1 + n, max: MAX_APP_HOLDERS }
+    });
+  }));
+
   // Security review 5 Dec 2026: team entries are details of OTHER people, so every field is checked and limited.
-  const TEAM_PERMS = ['view', 'alerts', 'cameras', 'storage', 'reports'];
   function teamFields(b, { needEmailOk = false } = {}) {
     const name = String(b.name || '').trim().slice(0, 80);
     if (!name) throw httpError(400, 'Name required');
@@ -177,14 +217,90 @@ module.exports = function register(app, core) {
     if (needEmailOk && email && (!isEmail(email) || email.length > 200)) throw httpError(400, 'Valid email required');
     return { name, phone, email };
   }
-  app.post('/api/team/add-holder', auth, userLimiter(30), wrap(async (req, res) => {
+  const inviteHolder = wrap(async (req, res) => {
     const f = teamFields(req.body || {}, { needEmailOk: true });
-    const snap = await db.collection('team_holders').where('ownerUid', '==', req.user.uid).get();
-    if (snap.size >= 3) throw httpError(400, 'Maximum 3 holders');
-    const asked = Array.isArray(req.body.permissions) ? req.body.permissions : ['view'];
-    const permissions = [...new Set(asked.map(String).filter(p => TEAM_PERMS.includes(p)))];
-    await db.collection('team_holders').add({ ownerUid: req.user.uid, name: f.name, phone: f.phone, email: f.email, role: 'App Holder', permissions: permissions.length ? permissions : ['view'], created: Date.now() });
+    if (!f.phone && !f.email) throw httpError(400, 'Enter a phone number or an email, so the person can log in');
+    const ownerUid = req.user.uid;
+    const u = (await db.collection('users').doc(ownerUid).get()).data() || {};
+    let pn = phoneNorm(f.phone);
+    if (pn && !f.phone.trim().startsWith('+')) pn = phoneNorm((u.countryCode || '') + pn.replace(/^\+0*/, '')); // no "+": use the owner's country code
+    if (pn && !/^\+[1-9]\d{7,14}$/.test(pn)) throw httpError(400, 'Phone must include the country code, for example +919812345678');
+    const el = f.email.toLowerCase();
+    if ((pn && pn === req.user.phone) || (el && el === String(req.user.email || '').toLowerCase())) throw httpError(400, 'You are already the main owner of this account');
+    const snap = await db.collection('team_holders').where('ownerUid', '==', ownerUid).get();
+    if (1 + snap.size >= MAX_APP_HOLDERS) throw httpError(400, `Maximum ${MAX_APP_HOLDERS} app holders including you`);
+    const dup = snap.docs.some(d => { const x = d.data(); return (pn && (x.phoneNorm === pn || phoneNorm(x.phone) === pn)) || (el && String(x.email || '').toLowerCase() === el); });
+    if (dup) throw httpError(409, 'This person has already been invited');
+    const asked = Array.isArray(req.body.permissions) ? req.body.permissions.map(String) : [];
+    const permissions = [...new Set(asked.filter(p => HOLDER_PERMS.includes(p)))];
+    const ref = await db.collection('team_holders').add({
+      ownerUid, name: f.name, phone: f.phone, email: f.email, phoneNorm: pn, emailLower: el, role: 'App Holder',
+      status: 'invited', permissions, created: Date.now()
+    });
+    res.json({ success: true, id: ref.id, status: 'invited', appHolders: { used: 2 + snap.size, max: MAX_APP_HOLDERS } });
+  });
+  app.post('/api/team/add-holder', auth, userLimiter(30), inviteHolder); // the first route name
+  app.post('/api/team/invite', auth, userLimiter(30), inviteHolder);
+
+  // Invitations waiting for the person who is logged in now (matched by their verified phone number or verified email).
+  async function invitesFor(user) {
+    const found = new Map();
+    const looks = [];
+    if (user.phone) looks.push(['phoneNorm', user.phone]);
+    if (user.email && user.emailVerified) looks.push(['emailLower', String(user.email).toLowerCase()]);
+    for (const [field, value] of looks) {
+      const snap = await db.collection('team_holders').where(field, '==', value).limit(20).get();
+      snap.docs.forEach(d => { if ((d.data().status || 'invited') === 'invited') found.set(d.id, { id: d.id, ...d.data() }); });
+    }
+    return [...found.values()];
+  }
+  app.get('/api/team/invites', auth, userLimiter(60), wrap(async (req, res) => {
+    const list = await invitesFor(req.user);
+    res.json({ invites: await Promise.all(list.map(async x => ({ id: x.id, ownerName: await ownerNameOf(x.ownerUid), created: x.created || null }))) });
+  }));
+  app.post('/api/team/accept', auth, userLimiter(20), wrap(async (req, res) => {
+    const me = req.user.uid;
+    const invite = (await invitesFor(req.user)).find(x => x.id === String((req.body || {}).id || ''));
+    if (!invite) throw httpError(404, 'Invitation not found. Log in with the phone number or the verified email that was invited.');
+    if (invite.ownerUid === me) throw httpError(400, 'You are the main owner of this account');
+    if (await holderLinkOf(me)) throw httpError(409, 'This login already works on another account');
+    const own = (await db.collection('users').doc(me).get()).data() || {};
+    if (planActive(own)) throw httpError(409, 'This login has its own plan. Use another login to join this account.');
+    const perms = (Array.isArray(invite.permissions) ? invite.permissions : []).filter(p => HOLDER_PERMS.includes(p));
+    await db.collection('team_links').doc(me).set({ ownerUid: invite.ownerUid, holderId: invite.id, permissions: perms, name: invite.name || '', created: Date.now() });
+    await db.collection('team_holders').doc(invite.id).set({ status: 'active', holderUid: me, linkedAt: Date.now() }, { merge: true });
+    res.json({ success: true, ownerName: await ownerNameOf(invite.ownerUid), permissions: perms });
+  }));
+
+  // Ends one holder's access: the link goes first (so the next request is already refused), then their alert push tokens are taken
+  // out of the owner's list, then the entry.
+  async function endHolder(ownerUid, holderDoc) {
+    const d = holderDoc.data() || {};
+    if (d.holderUid) {
+      const linkRef = db.collection('team_links').doc(d.holderUid);
+      const link = await linkRef.get();
+      const tokens = link.exists && link.data().ownerUid === ownerUid && Array.isArray(link.data().tokens) ? link.data().tokens.filter(Boolean) : [];
+      if (link.exists && link.data().ownerUid === ownerUid) await linkRef.delete();
+      if (tokens.length) await db.collection('users').doc(ownerUid).set({ fcmTokens: FV.arrayRemove(...tokens) }, { merge: true });
+    }
+    await holderDoc.ref.delete();
+  }
+  app.post('/api/team/leave', auth, wrap(async (req, res) => {
+    if (!req.actor.isHolder) throw httpError(400, 'You are not an app holder of another account');
+    const snap = await db.collection('team_holders').doc(req.actor.holderId).get();
+    if (snap.exists && snap.data().ownerUid === req.actor.ownerUid) await endHolder(req.actor.ownerUid, snap);
+    else await db.collection('team_links').doc(req.actor.uid).delete();
     res.json({ success: true });
+  }));
+  app.post('/api/team/holder/:id/permissions', auth, userLimiter(60), wrap(async (req, res) => {
+    const ref = db.collection('team_holders').doc(req.params.id);
+    const snap = await ref.get();
+    if (!snap.exists || snap.data().ownerUid !== req.user.uid) throw httpError(404, 'Not found');
+    const asked = Array.isArray(req.body.permissions) ? req.body.permissions.map(String) : [];
+    const permissions = [...new Set(asked.filter(p => HOLDER_PERMS.includes(p)))];
+    await ref.set({ permissions }, { merge: true });
+    if (snap.data().holderUid) await db.collection('team_links').doc(snap.data().holderUid).set({ permissions }, { merge: true });
+    res.json({ success: true, permissions });
   }));
   app.post('/api/team/add-staff', auth, userLimiter(60), wrap(async (req, res) => {
     const f = teamFields(req.body || {});
@@ -198,17 +314,30 @@ module.exports = function register(app, core) {
     const ref = db.collection(col).doc(req.params.id);
     const snap = await ref.get();
     if (!snap.exists || snap.data().ownerUid !== req.user.uid) throw httpError(404, 'Not found');
-    await ref.delete();
+    if (col === 'team_holders') await endHolder(req.user.uid, snap);
+    else await ref.delete();
     res.json({ success: true });
   }));
 
   app.post('/api/categories/select', auth, wrap(async (req, res) => {
-    const ids = Array.isArray(req.body.categoryIds) ? [...new Set(req.body.categoryIds.map(Number))] : [];
+    // The normal form is a list (categoryIds). Old clients sent one categoryId: it still works.
+    const rawIds = Array.isArray(req.body.categoryIds) ? req.body.categoryIds : (req.body.categoryId !== undefined && req.body.categoryId !== null ? [req.body.categoryId] : []);
+    const ids = [...new Set(rawIds.map(Number))];
     if (!ids.length || ids.some(id => !CATEGORIES.some(c => c.id === id))) throw httpError(400, 'categoryIds must be a list of valid category ids');
-    const subs = Array.isArray(req.body.subCategories) ? req.body.subCategories.map(x => String(x).slice(0, 60)).slice(0, 30) : [];
-    const customCategory = String(req.body.customCategory || '').trim().slice(0, 100);
-    await db.collection('users').doc(req.user.uid).set({ selectedCategories: ids, selectedSubCategories: subs, customCategory }, { merge: true });
-    res.json({ success: true, selectedCategories: ids, selectedSubCategories: subs, customCategory });
+    const subs = Array.isArray(req.body.subCategories) ? req.body.subCategories.map(x => String(x).replace(/[<>\x00-\x1f]/g, '').trim().slice(0, 60)).filter(Boolean).slice(0, 150) : [];
+    // Own categories: a validated list (customCategories) plus the old single text (customCategory), kept in step.
+    const own = req.body.customCategories !== undefined && req.body.customCategories !== null ? cleanOwnCategories(req.body.customCategories) : null;
+    const customCategory = String(req.body.customCategory !== undefined && req.body.customCategory !== null ? req.body.customCategory : (own || []).join(', ')).trim().slice(0, 100);
+    const customCategories = own || (customCategory ? [customCategory] : []);
+    const doc = { selectedCategories: ids, selectedSubCategories: subs, customCategory, customCategories };
+    // Optional size of the place: small, medium or big (empty clears it). It only shapes the advice.
+    if (req.body.shopSize !== undefined && req.body.shopSize !== null) {
+      const size = String(req.body.shopSize).trim().toLowerCase();
+      if (size && !['small', 'medium', 'big'].includes(size)) throw httpError(400, 'shopSize must be small, medium or big');
+      doc.shopSize = size;
+    }
+    await db.collection('users').doc(req.user.uid).set(doc, { merge: true });
+    res.json({ success: true, selectedCategories: ids, selectedSubCategories: subs, customCategory, customCategories, ...(doc.shopSize !== undefined ? { shopSize: doc.shopSize } : {}) });
   }));
 
   app.get('/api/agents', (req, res) => res.json(AGENTS));
@@ -247,6 +376,20 @@ module.exports = function register(app, core) {
 
   app.get('/api/user/full-box', auth, wrap(async (req, res) => {
     const uid = req.user.uid;
+    if (req.actor.isHolder) {
+      // A holder sees their own profile, the cameras and their own holder entry. No plan, payment, storage or other holder's details.
+      const [own, camSnap, mine] = await Promise.all([
+        db.collection('users').doc(req.actor.uid).get(),
+        db.collection('cameras').where('uid', '==', uid).limit(200).get(),
+        db.collection('team_holders').doc(req.actor.holderId).get()
+      ]);
+      return res.json({
+        user: publicUser(own.data() || {}),
+        cameras: { count: camSnap.size, list: camSnap.docs.map(publicCamera) },
+        team: { holders: mine.exists ? [holderOut({ id: mine.id, ...mine.data() })] : [], staff: [] },
+        role: 'holder'
+      });
+    }
     const [userSnap, camSnap, holdSnap, staffSnap] = await Promise.all([
       db.collection('users').doc(uid).get(),
       db.collection('cameras').where('uid', '==', uid).limit(200).get(),

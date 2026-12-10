@@ -61,7 +61,7 @@ const DEEP_RE = /(fir\b|police|court|case|legal|law|lawyer|medical|doctor|hospit
 // A photo that asks for a deep look also goes to Sonnet; other photos use Haiku.
 const DEEP_PHOTO_RE = /(in detail|detailed|analy[sz]e|analysis|compare|explain fully|forensic|vistar|poori jaankari|poora batao)/i;
 // Questions about the customer's own numbers need their data -> never "light" (that data does not go to Gemini).
-const DATA_RE = /(my |mera|meri|mere|footfall|sales|sale\b|customer|busy|rush|bheed|report|today|aaj|kal|yesterday|week|hafte|month|mahine|count|ginti|camera \d|alert|kitne|how many)/i;
+const DATA_RE = /(my |mera|meri|mere|footfall|sales|sale\b|customer|busy|rush|bheed|report|today|aaj|kal|yesterday|week|hafte|month|mahine|count|ginti|camera \d|alert|kitne|how many|where is|where's|whereabouts|last seen|who |kahan|kahaan|kidhar|kaun|status|missing|laapata|emergency|identify|pehchan|person|people|categor)/i;
 const LIGHT_MAX_CHARS = 300;
 
 // 'light' = short general text, no photo, no own data, not deep (these answers can be cached).

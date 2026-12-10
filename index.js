@@ -74,7 +74,8 @@ app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
     notifyOwner('err:' + req.method + where, `Server error ${status} on ${req.method} ${where} (${code}). Details are in the server log.`);
   }
   // 502/503 texts are written by this server (for example "AI timeout"), so they are safe to show
-  res.status(status).json(errorBody(status, err.message));
+  // A route can give its own stable code (err.apiCode), for example HOLDER_NOT_ALLOWED.
+  res.status(status).json({ ...errorBody(status, err.message), ...(err.apiCode ? { code: String(err.apiCode).slice(0, 40) } : {}) });
 });
 
 process.on('unhandledRejection', e => {

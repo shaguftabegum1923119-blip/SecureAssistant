@@ -4,8 +4,9 @@ module.exports = function register(app, core) {
   const {
     CAMERA_METHODS, DAY_MS, FV, PYTHON_AI_URL, PYTHON_SECRET, RtcRole, RtcTokenBuilder,
     addUsage, admin, assertStorage, auth, bucket, buildContext, cameraHealthStatus, createAlert, crypto, db,
-    encryptBuffer, encryptText, envInt, fetch, getPrice, getTime, httpError, localParts, missing, notifyOwner,
-    num, planActive, publicCamera, requirePro, sanitizeFilename, sendPush, takeDaily, upload, userLimiter, wrap
+    decryptBuffer, encryptBuffer, encryptText, envInt, fetch, getPrice, getTime, httpError, localParts, missing, notifyOwner,
+    holderCan, num, planActive, publicCamera, requirePro, sanitizeFilename, sendPush, takeDaily, upload, userLimiter, wrap,
+    NOTIFY_TYPES, EMERGENCY_TYPES, alertCode, notifyOf, pushWord, recentDocs
   } = core;
   const FormData = require('form-data');
   const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -126,6 +127,7 @@ module.exports = function register(app, core) {
     if (!RtcTokenBuilder) throw httpError(500, 'agora-token package not installed');
     const { channelName, secureCode, role } = req.body || {};
     let channel, rtcRole = role === 'viewer' ? RtcRole.SUBSCRIBER : RtcRole.PUBLISHER;
+    if (!holderCan(req, 'cameras')) rtcRole = RtcRole.SUBSCRIBER; // a holder can only watch, unless the owner allowed cameras
     if (secureCode) {
       const c = (await db.collection('secure_codes').doc(String(secureCode)).get()).data();
       if (!c || c.uid !== req.user.uid) throw httpError(403, 'Invalid code');
@@ -262,6 +264,8 @@ module.exports = function register(app, core) {
     // Security review 5 Dec 2026: a push token has a sane length (the list in the user record cannot grow without end).
     if (!req.body.fcmToken || String(req.body.fcmToken).length > 512) throw httpError(400, 'fcmToken required');
     await db.collection('users').doc(req.user.uid).set({ fcmTokens: FV.arrayUnion(String(req.body.fcmToken)) }, { merge: true });
+    // A holder's phone gets the alert pushes too; the token is remembered on the link so it is removed when the holder is removed.
+    if (req.actor && req.actor.isHolder) await db.collection('team_links').doc(req.actor.uid).set({ tokens: FV.arrayUnion(String(req.body.fcmToken)) }, { merge: true });
     res.json({ success: true });
   }));
 
@@ -270,8 +274,11 @@ module.exports = function register(app, core) {
     const alertData = { alertId: 'alert_' + wt.ts, userUid: req.user.uid, cameraId: b.cameraId ? String(b.cameraId).slice(0, 100) : null, alertType: String(b.alertType || 'Intrusion').slice(0, 40), message: String(b.message || 'Detected').slice(0, 300), created: wt.ts, createdAtExact: wt.utcExact, beforeExact: wt.beforeExact, afterExact: wt.afterExact };
     await db.collection('alerts').add(alertData);
     try {
-      const tokens = ((await db.collection('users').doc(req.user.uid).get()).data() || {}).fcmTokens || [];
-      await sendPush(req.user.uid, tokens, { title: alertData.alertType, body: alertData.message });
+      const u = (await db.collection('users').doc(req.user.uid).get()).data() || {};
+      // Same rules as every other alert: the customer's muted types and quiet hours, and the push in the customer's language.
+      if (core.pushDecision(u, alertData.alertType, wt.ts).send) {
+        await sendPush(req.user.uid, u.fcmTokens || [], core.pushWords(u.language, alertData.alertType, alertData.message, ''), { high: alertData.alertType === 'Person Down' });
+      }
     } catch (e) { console.warn('push failed:', e.message); }
     res.json({ success: true, alert: alertData });
   }));
@@ -281,6 +288,22 @@ module.exports = function register(app, core) {
     try { snap = await db.collection('alerts').where('userUid', '==', req.user.uid).orderBy('created', 'desc').limit(100).get(); }
     catch (e) { console.warn('alerts index missing:', e.message); snap = await db.collection('alerts').where('userUid', '==', req.user.uid).limit(100).get(); }
     res.json({ count: snap.size, alerts: snap.docs.map(d => d.data()) });
+  }));
+
+  // The picture saved with a Person Down alert (stored encrypted, kept 7 days). Only the account owner or an app holder can open it.
+  app.get('/api/alert/snapshot/:id', auth, wrap(async (req, res) => {
+    const id = String(req.params.id || '');
+    if (!/^[A-Za-z0-9_-]{4,60}$/.test(id)) throw httpError(400, 'Invalid picture id');
+    const d = await db.collection('alert_snapshots').doc(id).get();
+    if (!d.exists || d.data().uid !== req.user.uid) throw httpError(404, 'Picture not found. It may have expired.');
+    const row = d.data();
+    if (row.expiresAt && new Date(row.expiresAt).getTime() < Date.now()) throw httpError(404, 'Picture not found. It may have expired.');
+    let buf;
+    try { buf = decryptBuffer(Buffer.from(String(row.data || ''), 'base64'), req.user.uid); }
+    catch (e) { throw httpError(404, 'Picture not found. It may have expired.'); }
+    res.set('Cache-Control', 'private, no-store');
+    res.set('Content-Type', 'image/jpeg');
+    res.send(buf);
   }));
 
   const VEHICLE_LABELS = ['car', 'motorcycle', 'bus', 'truck', 'bicycle'];
@@ -303,6 +326,94 @@ module.exports = function register(app, core) {
     if (!Object.keys(st).length) throw httpError(400, 'No settings sent');
     await db.collection('users').doc(req.user.uid).set({ alertSettings: st }, { merge: true });
     res.json({ success: true, settings: st });
+  }));
+
+  // ---------- NOTIFICATION SETTINGS (which alerts reach the phone, quiet hours, daily summary) ----------
+  const notifyView = u => {
+    const n = notifyOf(u);
+    return { mutedTypes: n.mutedTypes, quietEnabled: n.quietEnabled, quietFrom: n.quietFrom, quietTo: n.quietTo, dailySummary: n.dailySummary, summaryHour: n.summaryHour };
+  };
+  app.get('/api/settings/notifications', auth, wrap(async (req, res) => {
+    const u = (await db.collection('users').doc(req.user.uid).get()).data() || {};
+    res.json({ settings: notifyView(u), types: NOTIFY_TYPES, alwaysOn: EMERGENCY_TYPES });
+  }));
+
+  app.post('/api/settings/notifications', auth, userLimiter(60), wrap(async (req, res) => {
+    const b = req.body || {}, st = {};
+    const hour = v => { const n = Number(v); if (!Number.isInteger(n) || n < 0 || n > 23) throw httpError(400, 'Hours must be whole numbers from 0 to 23'); return n; };
+    const flag = v => v === true || v === 'true';
+    if (b.mutedTypes !== undefined) {
+      if (!Array.isArray(b.mutedTypes) || b.mutedTypes.length > 20) throw httpError(400, 'mutedTypes must be a list');
+      // Unknown codes are refused. Emergency types are never muted: they are left out, not an error.
+      const codes = [...new Set(b.mutedTypes.map(alertCode))];
+      if (codes.some(c => !NOTIFY_TYPES.includes(c))) throw httpError(400, 'Unknown alert type');
+      st.mutedTypes = codes.filter(c => !EMERGENCY_TYPES.includes(c));
+    }
+    if (b.quietEnabled !== undefined) st.quietEnabled = flag(b.quietEnabled);
+    if (b.quietFrom !== undefined) st.quietFrom = hour(b.quietFrom);
+    if (b.quietTo !== undefined) st.quietTo = hour(b.quietTo);
+    if (b.dailySummary !== undefined) st.dailySummary = flag(b.dailySummary);
+    if (b.summaryHour !== undefined) st.summaryHour = hour(b.summaryHour);
+    if (!Object.keys(st).length) throw httpError(400, 'No settings sent');
+    const ref = db.collection('users').doc(req.user.uid);
+    const u0 = (await ref.get()).data() || {};
+    const merged = { ...(u0.notifySettings || {}), ...st };
+    // The older "daily report" switch follows the new daily summary switch.
+    await ref.set({ notifySettings: merged, ...(st.dailySummary !== undefined ? { dailyReportEnabled: st.dailySummary } : {}) }, { merge: true });
+    const u1 = (await ref.get()).data() || {};
+    res.json({ success: true, settings: notifyView(u1), alwaysOn: EMERGENCY_TYPES });
+  }));
+
+  // A test push in the customer's language. It ignores muted types and quiet hours, because the customer asked for it.
+  app.post('/api/notify/test', auth, userLimiter(5), wrap(async (req, res) => {
+    const u = (await db.collection('users').doc(req.user.uid).get()).data() || {};
+    const tokens = u.fcmTokens || [];
+    if (!tokens.length) throw httpError(400, 'This phone is not registered for notifications yet. Open the app on the phone and allow notifications.');
+    const r = await sendPush(req.user.uid, tokens, { title: pushWord(u.language, 'push_test_title'), body: pushWord(u.language, 'push_test_body') });
+    res.json({ success: true, devices: tokens.length, sent: r && r.sent != null ? r.sent : tokens.length });
+  }));
+
+  // ---------- DAILY REPORT: today and the previous 7 days, per camera and per alert type (codes only; the app writes the words) ----------
+  app.get('/api/report/days', auth, wrap(async (req, res) => {
+    const uid = req.user.uid;
+    const u = (await db.collection('users').doc(uid).get()).data() || {};
+    const tz = u.timezone || 'UTC';
+    const days = Math.max(1, Math.min(8, parseInt(req.query.days, 10) || 8));
+    const now = Date.now();
+    const dates = [];
+    for (let i = 0; i < days; i++) dates.push(localParts(now - i * DAY_MS, tz).date);
+    const since = now - (days + 1) * DAY_MS;
+    const [ff, alerts, camSnap] = await Promise.all([
+      recentDocs('footfall', 'uid', uid, since, 5000),
+      recentDocs('alerts', 'userUid', uid, since, 2000),
+      db.collection('cameras').where('uid', '==', uid).limit(50).get()
+    ]);
+    const cams = camSnap.docs.map(d => ({ id: d.id, name: String(d.data().name || 'Camera').slice(0, 60), state: cameraHealthStatus(d.data().health).state }));
+    const nameOf = id => (cams.find(c => c.id === id) || {}).name || null;
+    const byDate = Object.fromEntries(dates.map(d => [d, { date: d, people: 0, vehicles: 0, byHour: {}, alerts: {}, alertTotal: 0, cams: {} }]));
+    const camRow = (day, id) => (day.cams[id || 'other'] = day.cams[id || 'other'] || { id: id || null, people: 0, alerts: 0 });
+    ff.forEach(r => {
+      const p = localParts(r.created, tz), day = byDate[p.date];
+      if (!day) return;
+      day.people += r.personCount || 0; day.vehicles += r.vehicleCount || 0;
+      day.byHour[p.hour] = (day.byHour[p.hour] || 0) + (r.personCount || 0);
+      camRow(day, r.cameraId).people += r.personCount || 0;
+    });
+    alerts.forEach(a => {
+      const day = byDate[localParts(a.created, tz).date];
+      if (!day) return;
+      const code = alertCode(a.alertType) || 'unknown';
+      day.alerts[code] = (day.alerts[code] || 0) + 1; day.alertTotal += 1;
+      camRow(day, a.cameraId).alerts += 1;
+    });
+    const out = dates.map(d => {
+      const day = byDate[d];
+      const peak = Object.entries(day.byHour).sort((a, b) => b[1] - a[1])[0];
+      const cameras = Object.values(day.cams).map(c => ({ id: c.id, name: c.id ? nameOf(c.id) : null, people: c.people, alerts: c.alerts }))
+        .sort((a, b) => (b.people + b.alerts) - (a.people + a.alerts)).slice(0, 20);
+      return { date: d, people: day.people, vehicles: day.vehicles, peakHour: peak && peak[1] > 0 ? Number(peak[0]) : null, alerts: day.alerts, alertTotal: day.alertTotal, cameras };
+    });
+    res.json({ timezone: tz, generatedAt: new Date(now).toISOString(), days: out, cameras: cams });
   }));
 
   app.post('/api/analytics/frame', auth, userLimiter(60), upload.single('frame'), wrap(async (req, res) => {

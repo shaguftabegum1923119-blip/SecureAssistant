@@ -441,11 +441,11 @@ test('review: team entries need a name, a sane phone and only known permissions'
   assert.equal((await call('POST', '/api/team/add-holder', { headers: tok('A'), body: { name: '' } })).status, 400);
   assert.equal((await call('POST', '/api/team/add-holder', { headers: tok('A'), body: { name: 'Ravi', phone: 'call me maybe' } })).status, 400);
   assert.equal((await call('POST', '/api/team/add-holder', { headers: tok('A'), body: { name: 'Ravi', email: 'not-an-email' } })).status, 400);
-  const ok = await call('POST', '/api/team/add-holder', { headers: tok('A'), body: { name: 'R'.repeat(300), phone: '+91 98123-45678', permissions: ['view', 'owner', 'delete_all', 'alerts'] } });
+  const ok = await call('POST', '/api/team/add-holder', { headers: tok('A'), body: { name: 'R'.repeat(300), phone: '+91 98123-45678', permissions: ['view', 'owner', 'delete_all', 'alerts', 'delete'] } });
   assert.equal(ok.status, 200);
   const holders = (await db.collection('team_holders').where('ownerUid', '==', 'A').get()).docs.map(d => d.data());
   assert.equal(holders[0].name.length, 80);
-  assert.deepEqual(holders[0].permissions, ['view', 'alerts']);
+  assert.deepEqual(holders[0].permissions, ['delete'], 'only the known extras are kept');
   const st = await call('POST', '/api/team/add-staff', { headers: tok('A'), body: { name: 'Guard', role: 'z'.repeat(200) } });
   assert.equal(st.status, 200);
   const staff = (await db.collection('team_staff').where('ownerUid', '==', 'A').get()).docs.map(d => d.data());
@@ -588,7 +588,11 @@ test('the system prompt asks for short answers and for the customer\'s own langu
   });
   const a = seen.find(s => s.role === 'answer');
   assert.match(a.system, /SHORT by default/);
-  assert.match(a.system, /also when the message mixes languages/);
+  assert.match(a.system, /never forced to English/);
+  assert.match(a.system, /Hinglish, Roman Urdu/);
+  assert.match(a.system, /mixes two languages/);
+  assert.match(a.system, /cannot tell the language/);
+  assert.match(a.system, /voice/);
   assert.match(a.system, /100 percent secure/);
   assert.match(a.system, /never promise a refund/);
   assert.equal(a.maxTokens, 600);
@@ -893,4 +897,919 @@ test('account deletion also removes the customer\'s AI usage rows and chats, and
   assert.deepEqual((await left('ai_totals')).sort(), ['B', 'global']);
   assert.deepEqual(await left('chats'), []);
   assert.deepEqual(await left('support_chats'), []);
+});
+
+// ---------- 9 Dec 2026: attachments, feedback, review, terms, shop size ----------
+const core = require('./core');
+const img = (n = 10) => ({ buffer: Buffer.from('x'.repeat(n)), size: n, mimetype: 'image/jpeg', originalname: 'a.jpg' });
+const pdf = (pages, extra = 0) => {
+  const body = '%PDF-1.4\n' + Array.from({ length: pages }, () => '<< /Type /Page /Parent 1 0 R >>\n').join('') + '<< /Type /Pages /Count ' + pages + ' >>\n' + 'x'.repeat(extra);
+  return { buffer: Buffer.from(body, 'latin1'), size: Buffer.byteLength(body, 'latin1'), mimetype: 'application/pdf', originalname: 'a.pdf' };
+};
+const mediaRun = async (files, body = {}, uid = 'M') => {
+  const seen = [];
+  let r;
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen }), async () => {
+    r = await wahab(uid, { message: 'What do you see?', ...body }, { files });
+  });
+  return { r, seen: seen.find(s => s.role === 'answer') };
+};
+
+test('attachments: one picture still works, six pictures go to Claude as six image blocks in one question', async () => {
+  await seedUser('M', paid);
+  const one = await mediaRun([img()]);
+  assert.equal(one.r.status, 200);
+  assert.equal(one.seen.messages.at(-1).content.filter(b => b.type === 'image').length, 1);
+  const six = await mediaRun([1, 2, 3, 4, 5, 6].map(() => img()), { kind: 'video' });
+  assert.equal(six.r.status, 200);
+  assert.equal(six.seen.messages.at(-1).content.filter(b => b.type === 'image').length, 6);
+  assert.match(six.seen.system, /ONE short video, in time order/);
+  // every picture and page counts as one photo question for the daily allowance
+  assert.equal(await countOf('M', 'wahab_media'), 7);
+});
+
+test('attachments: 7 pictures, a wrong type, a big picture and a question-less video are refused before any AI call', async () => {
+  await seedUser('M', paid);
+  const bad = async (files, body, text) => {
+    const { r, seen } = await mediaRun(files, body);
+    assert.equal(r.status, 400, text);
+    assert.equal(seen, undefined, 'no AI call for: ' + text);
+  };
+  await bad(Array.from({ length: 7 }, () => img()), {}, '7 pictures');
+  await bad([{ ...img(), mimetype: 'image/svg+xml' }], {}, 'svg');
+  await bad([{ ...img(), size: 6 * 1024 * 1024 }], {}, 'one picture over 5 MB');
+  await bad(Array.from({ length: 4 }, () => ({ ...img(), size: 4 * 1024 * 1024 })), {}, 'together over 15 MB');
+  await bad([img(), img()], { message: '' }, 'several pictures without a question');
+  await bad([img(), pdf(1)], {}, 'a PDF mixed with a picture');
+  assert.equal(await countOf('M', 'wahab_media'), 0);
+});
+
+test('attachments: no plan -> refused for pictures and for a PDF', async () => {
+  await seedUser('N'); // free customer
+  const r = await wahab('N', { message: 'What is this?' }, { files: [img(), img()] });
+  assert.equal(r.status, 403);
+  const d = await wahab('N', { message: 'Read this', kind: 'document' }, { files: [pdf(1)] });
+  assert.equal(d.status, 403);
+});
+
+test('documents: a PDF goes to Claude as a document block; page limit, size, signature and a question are checked', async () => {
+  await seedUser('M', paid);
+  const ok = await mediaRun([pdf(3)], { kind: 'document' });
+  assert.equal(ok.r.status, 200);
+  const doc = ok.seen.messages.at(-1).content.find(b => b.type === 'document');
+  assert.equal(doc.source.media_type, 'application/pdf');
+  assert.match(ok.seen.system, /attached a document/);
+  assert.equal(await countOf('M', 'wahab_media'), 3, 'each page counts as one photo');
+  assert.equal((await mediaRun([pdf(11)], { kind: 'document' })).r.status, 400, 'more than 10 pages');
+  assert.equal((await mediaRun([pdf(1, 11 * 1024 * 1024)], { kind: 'document' })).r.status, 400, 'over 10 MB');
+  const fake = { ...pdf(1), buffer: Buffer.from('not a pdf at all'), size: 16 };
+  assert.equal((await mediaRun([fake], { kind: 'document' })).r.status, 400, 'no PDF signature');
+  assert.equal((await mediaRun([pdf(1)], { kind: 'document', message: '' })).r.status, 400, 'a document needs a question');
+});
+
+test('attachments: the daily allowance of pictures and pages stops a request before the AI call', async () => {
+  await seedUser('M', paid);
+  process.env.WAHAB_MEDIA_UNITS_PER_DAY = '2';
+  try {
+    const { r, seen } = await mediaRun([img(), img(), img()]);
+    assert.equal(r.status, 429);
+    assert.match(r.body.error, /limit for pictures and documents/);
+    assert.equal(seen, undefined);
+    assert.equal((await mediaRun([img(), img()])).r.status, 200);
+    assert.equal((await mediaRun([img()])).r.status, 429, 'the two pictures used the allowance');
+  } finally { delete process.env.WAHAB_MEDIA_UNITS_PER_DAY; }
+});
+
+test('attachments: one ledger row per question, and no picture is stored in the chat', async () => {
+  await seedUser('M', paid);
+  const { r } = await mediaRun([img(), img()]);
+  assert.equal(r.status, 200);
+  assert.equal((await ledgerRows()).filter(x => x.uid === 'M').length, 1);
+  const chats = (await db.collection('chats').get()).docs.map(d => d.data());
+  assert.ok(chats.every(c => !JSON.stringify(c).includes('xxxxxxxxxx')), 'picture bytes are never stored');
+  assert.equal(core.chatCrypto.open(chats.find(c => c.role === 'user').message, 'M'), 'What do you see?');
+  assert.equal(chats.find(c => c.role === 'user').mediaCount, 2);
+});
+
+test('feedback: good or bad is stored with the message id only; bad input is refused and stores nothing', async () => {
+  await seedUser('A');
+  const f = body => call('POST', '/api/wahab/feedback', { headers: tok('A'), body });
+  assert.equal((await call('POST', '/api/wahab/feedback', { body: { messageId: 'abcdefgh', rating: 'good' } })).status, 401);
+  const ok = await f({ messageId: 'abcdefgh1234', rating: 'bad', reason: ' Not correct ' });
+  assert.equal(ok.status, 200);
+  const rows = (await db.collection('wahab_feedback').get()).docs.map(d => d.data());
+  assert.equal(rows.length, 1);
+  assert.deepEqual(Object.keys(rows[0]).sort(), ['createdAt', 'messageId', 'rating', 'reason']);
+  assert.equal(rows[0].reason, 'Not correct');
+  for (const b of [{ messageId: 'x', rating: 'good' }, { messageId: 'abcdefgh1234', rating: 'great' }, { messageId: 'abcdefgh1234', rating: 'good', reason: 'y'.repeat(201) }, { messageId: 'bad id with spaces', rating: 'good' }]) {
+    assert.equal((await f(b)).status, 400, JSON.stringify(b).slice(0, 40));
+  }
+  assert.equal((await db.collection('wahab_feedback').get()).size, 1, 'a refused request stores nothing');
+});
+
+test('review: needs consent, a plan and a valid body; stored encrypted for 30 days; erased with the account', async () => {
+  await seedUser('A', paid); await seedUser('F');
+  const body = { messageId: 'review-0001', answer: 'Keep the cash desk near the door.', question: 'Where do I put it?' };
+  const post = (b, u = 'A') => call('POST', '/api/wahab/review', { headers: tok(u), body: b });
+  assert.equal((await post(body)).status, 400, 'no consent');
+  assert.equal((await post({ ...body, consent: false })).status, 400);
+  assert.equal((await post({ ...body, consent: true }, 'F')).status, 403, 'free customer');
+  assert.equal((await post({ ...body, consent: true, answer: '' })).status, 400);
+  assert.equal((await post({ ...body, consent: true, answer: 'a'.repeat(4001) })).status, 400);
+  assert.equal((await post({ ...body, consent: true, messageId: '!' })).status, 400);
+  assert.equal((await db.collection('wahab_reviews').get()).size, 0, 'refused requests store nothing');
+  assert.equal((await post({ ...body, consent: true })).status, 200);
+  const rows = (await db.collection('wahab_reviews').get()).docs.map(d => d.data());
+  assert.equal(rows.length, 1);
+  assert.ok(core.chatCrypto.isSealed(rows[0].answer), 'stored encrypted');
+  assert.ok(!JSON.stringify(rows[0]).includes('cash desk'));
+  assert.equal(core.chatCrypto.open(rows[0].answer, 'A'), body.answer);
+  assert.ok(Math.abs(rows[0].expiresAt - rows[0].createdAt - 30 * DAY) < 1000);
+  await core.eraseUserData('A');
+  assert.equal((await db.collection('wahab_reviews').get()).size, 0);
+});
+
+test('terms: update-profile accepts only a valid terms version and time', async () => {
+  await seedUser('A');
+  const up = body => call('POST', '/api/auth/update-profile', { headers: tok('A'), body });
+  const now = new Date().toISOString();
+  assert.equal((await up({ termsVersion: '2026-12-09', termsAcceptedAt: now })).status, 200);
+  const u = (await db.collection('users').doc('A').get()).data();
+  assert.equal(u.termsVersion, '2026-12-09');
+  assert.equal(u.termsAcceptedAt, now);
+  for (const b of [{ termsVersion: '<script>', termsAcceptedAt: now }, { termsVersion: 'x'.repeat(21), termsAcceptedAt: now }, { termsVersion: '1', termsAcceptedAt: 'yesterday' }, { termsVersion: '1', termsAcceptedAt: '2030-01-01T00:00:00Z' }, { termsVersion: '1' }]) {
+    assert.equal((await up(b)).status, 400, JSON.stringify(b).slice(0, 50));
+  }
+});
+
+test('shop size: saved with the categories, only small, medium or big, and it shapes the Abdul Wahab prompt', async () => {
+  await seedUser('M', paid);
+  const sel = body => call('POST', '/api/categories/select', { headers: tok('M'), body: { categoryIds: [1], ...body } });
+  assert.equal((await sel({ shopSize: 'huge' })).status, 400);
+  const ok = await sel({ shopSize: 'Medium' });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.body.shopSize, 'medium');
+  assert.equal((await db.collection('users').doc('M').get()).data().shopSize, 'medium');
+  const seen = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen }), async () => { await wahab('M', { message: 'How can I arrange the shelves in my shop?' }); });
+  assert.match(seen.find(s => s.role === 'answer').system, /place is medium-sized/);
+  const seen2 = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen: seen2 }), async () => { await wahab('M', { message: 'How can I arrange the shelves in my shop today?', shopSize: 'big' }); });
+  assert.match(seen2.find(s => s.role === 'answer').system, /place is big-sized/);
+  assert.equal((await sel({ shopSize: '' })).body.shopSize, '');
+});
+
+test('own categories: a validated list is saved, the old single text and single categoryId still work, Abdul Wahab sees them', async () => {
+  await seedUser('OC', paid);
+  const sel = body => call('POST', '/api/categories/select', { headers: tok('OC'), body });
+  const ok = await sel({ categoryIds: [1, 13], customCategories: ['Tea Stall', '  Sweet   Shop ', 'tea stall'] });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(ok.body.customCategories, ['Tea Stall', 'Sweet Shop']);
+  const saved = (await db.collection('users').doc('OC').get()).data();
+  assert.deepEqual(saved.selectedCategories, [1, 13]);
+  assert.deepEqual(saved.customCategories, ['Tea Stall', 'Sweet Shop']);
+  assert.equal(saved.customCategory, 'Tea Stall, Sweet Shop');
+  // Bad input is refused and nothing changes.
+  for (const bad of [['a'], ['x'.repeat(41)], ['<b>x</b>'], ['Shop; DROP'], [5], ['A1', 'B2', 'C3', 'D4', 'E5', 'F6'], 'Tea', { 0: 'Tea' }]) {
+    assert.equal((await sel({ categoryIds: [1], customCategories: bad })).status, 400, JSON.stringify(bad));
+  }
+  assert.deepEqual((await db.collection('users').doc('OC').get()).data().customCategories, ['Tea Stall', 'Sweet Shop']);
+  // The words from the customer's own categories reach the Abdul Wahab prompt.
+  const seen = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen }), async () => { await wahab('OC', { message: 'How can I arrange the shelves in my shop?' }); });
+  assert.match(seen.find(s => s.role === 'answer').system, /Tea Stall, Sweet Shop/);
+  // Old clients: one categoryId and one customCategory text.
+  const old = await sel({ categoryId: 3, customCategory: 'Tea stall' });
+  assert.equal(old.status, 200);
+  assert.deepEqual(old.body.selectedCategories, [3]);
+  assert.deepEqual(old.body.customCategories, ['Tea stall']);
+  // Old stored data (only customCategory, no list) is read as a list of one.
+  assert.deepEqual(core.ownCategoriesOf({ customCategory: 'Old shop' }), ['Old shop']);
+  assert.deepEqual(core.ownCategoriesOf({ customCategory: '' }), []);
+  assert.deepEqual(core.ownCategoriesOf({ customCategories: ['A1'], customCategory: 'x' }), ['A1']);
+  // An empty list clears them.
+  const cleared = await sel({ categoryIds: [1], customCategories: [] });
+  assert.equal(cleared.status, 200);
+  assert.deepEqual(cleared.body.customCategories, []);
+  // No token, no change.
+  assert.equal((await call('POST', '/api/categories/select', { body: { categoryIds: [1] } })).status, 401);
+});
+
+// ---- Final prompt (10 Dec 2026): category catalog, people with consent, Person Down push, Wahab rules ----
+
+test('catalog: 13 categories, 8 or more sub-categories each, badges come from the tool list', () => {
+  const { CATEGORIES, AI_TOOLS } = require('./staticData');
+  assert.equal(CATEGORIES.length, 13);
+  const names = new Set();
+  for (const c of CATEGORIES) {
+    assert.ok(c.subCategories.length >= 8, `${c.name} has ${c.subCategories.length} sub-categories`);
+    assert.equal(new Set(c.subCategories.map(s => s.toLowerCase())).size, c.subCategories.length, `${c.name}: repeated sub-category`);
+    c.subCategories.forEach(s => names.add(s));
+    // The badge is the weakest status of the tools the category needs.
+    const statuses = c.needs.map(id => AI_TOOLS.find(t => t.id === id).status);
+    const expected = statuses.includes('coming_soon') ? 'off' : (statuses.includes('beta') ? 'beta' : 'live');
+    assert.equal(c.badge, expected, `${c.name} badge`);
+  }
+  assert.equal(CATEGORIES.reduce((n, c) => n + c.subCategories.length, 0), 204);
+  const byId = id => CATEGORIES.find(c => c.id === id).badge;
+  assert.equal(byId(6), 'off'); // Roads need the number plate tool
+  assert.equal(byId(7), 'off'); // Industrial needs the fire tool
+  assert.equal(byId(8), 'off'); // Police needs the weapon tool
+  assert.equal(byId(2), 'live');
+});
+
+test('catalog: the config file and the app data file are the same list', () => {
+  const fs = require('fs');
+  const json = require('./config/category_catalog.json');
+  const dartFile = require('path').join(__dirname, '..', 'lib', 'core', 'category_catalog_data.dart');
+  if (!fs.existsSync(dartFile)) return; // the app file lives in the app project, not in the live backend
+  const dart = fs.readFileSync(dartFile, 'utf8');
+  json.categories.forEach(c => {
+    assert.ok(dart.includes(`"name":"${c.name}"`) || dart.includes(`"name": "${c.name}"`), `${c.name} is in the app data`);
+  });
+});
+
+test('categories: sub-category text is cleaned and up to 150 are kept', async () => {
+  await seedUser('A', paid);
+  const many = Array.from({ length: 160 }, (_, i) => `Sub ${i}`);
+  const r = await call('POST', '/api/categories/select', { headers: tok('A'), body: { categoryIds: [1], subCategories: ['<b>Villas</b>', 'Flat\u0007s', '', ...many] } });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.selectedSubCategories.length, 150);
+  assert.equal(r.body.selectedSubCategories[0], 'bVillas/b');
+  assert.equal(r.body.selectedSubCategories[1], 'Flats');
+});
+
+test('people: adding a person needs the consent, a name and a photo; a child or elderly person also needs the guardian', async () => {
+  await seedUser('A', paid);
+  const enroll = (body, files = [img()]) => call('POST', '/api/facematch/enroll', { headers: tok('A'), body, files });
+  assert.equal((await enroll({ name: 'Ravi', role: 'staff' })).status, 400, 'no consent');
+  assert.equal((await enroll({ name: 'Ravi', role: 'staff', consent: 'false' })).status, 400, 'consent false');
+  assert.equal((await enroll({ role: 'staff', consent: 'true' })).status, 400, 'no name');
+  assert.equal((await enroll({ name: 'Ravi', role: 'staff', consent: 'true' }, [])).status, 400, 'no photo');
+  const child = await enroll({ name: 'Mini', role: 'child', consent: 'true' });
+  assert.equal(child.status, 400);
+  assert.match(JSON.stringify(child.body), /guardian/i);
+  const elderly = await enroll({ name: 'Dadaji', role: 'elderly', consent: 'true', guardian: 'false' });
+  assert.equal(elderly.status, 400);
+  assert.equal((await call('GET', '/api/facematch/list', { headers: tok('A') })).body.count, 0, 'nothing was saved');
+});
+
+test('people: no plan -> adding a person is refused', async () => {
+  await seedUser('F');
+  const r = await call('POST', '/api/facematch/enroll', { headers: tok('F'), body: { name: 'Ravi', consent: 'true' }, files: [img()] });
+  assert.equal(r.status, 403);
+});
+
+const seedPerson = (id, uid, extra = {}) => db.collection('faces').doc(id).set({ uid, name: 'Ravi', role: 'staff', kind: 'staff', consent: true, consentTimestamp: '2026-12-01T10:00:00.000Z', embEnc: 'x', ...extra });
+
+test('people: the list shows the consent date and the relation; another customer sees nothing', async () => {
+  await seedUser('A', paid); await seedUser('B', paid);
+  await seedPerson('p1', 'A', { role: 'child', kind: 'child', photoCount: 2 });
+  const a = (await call('GET', '/api/facematch/list', { headers: tok('A') })).body;
+  assert.equal(a.count, 1);
+  assert.equal(a.people[0].kind, 'child');
+  assert.equal(a.people[0].consentTimestamp, '2026-12-01T10:00:00.000Z');
+  assert.equal(a.people[0].photoCount, 2);
+  assert.equal((await call('GET', '/api/facematch/list', { headers: tok('B') })).body.count, 0);
+});
+
+test('people: last seen = the staff check-in times, no camera is invented, never seen says so; other customers get 404', async () => {
+  await seedUser('A', paid); await seedUser('B', paid);
+  await seedPerson('p1', 'A', { lastInAt: Date.parse('2026-12-09T04:30:00Z') });
+  await seedPerson('p2', 'A', { name: 'Never' });
+  const r = await call('GET', '/api/facematch/p1/last-seen', { headers: tok('A') });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.lastCheckIn, '2026-12-09T04:30:00.000Z');
+  assert.equal(r.body.lastCheckOut, null);
+  assert.equal(r.body.seenOnCamera, false);
+  assert.equal(r.body.camera, null);
+  assert.equal(r.body.clip, null);
+  assert.match(r.body.note, /No camera sighting is recorded/);
+  const never = await call('GET', '/api/facematch/p2/last-seen', { headers: tok('A') });
+  assert.equal(never.body.lastCheckIn, null);
+  assert.equal(never.body.lastCheckOut, null);
+  assert.equal((await call('GET', '/api/facematch/p1/last-seen', { headers: tok('B') })).status, 404);
+  assert.equal((await call('GET', '/api/facematch/p1/last-seen', {})).status, 401);
+});
+
+test('people: deleting a person erases the face data and the attendance records; only the owner can delete', async () => {
+  await seedUser('A', paid); await seedUser('B', paid);
+  await seedPerson('p1', 'A');
+  await db.collection('attendance').add({ uid: 'A', personId: 'p1', type: 'in', at: Date.now() });
+  await db.collection('attendance').add({ uid: 'A', personId: 'other', type: 'in', at: Date.now() });
+  assert.equal((await call('DELETE', '/api/facematch/p1', { headers: tok('B') })).status, 404);
+  assert.equal((await db.collection('faces').doc('p1').get()).exists, true, 'still there after a stranger tried');
+  const del = await call('DELETE', '/api/facematch/p1', { headers: tok('A') });
+  assert.equal(del.status, 200);
+  assert.equal((await db.collection('faces').doc('p1').get()).exists, false);
+  const left = (await db.collection('attendance').where('uid', '==', 'A').get()).docs.map(d => d.data().personId);
+  assert.deepEqual(left, ['other']);
+});
+
+test('Person Down: an urgent push (high priority) with the camera name; other alerts are normal', async () => {
+  const core = require('./core');
+  await seedUser('A', paid);
+  await db.collection('cameras').doc('cam1').set({ uid: 'A', name: 'Shop door' });
+  const u = { fcmTokens: ['tok1'], timezone: 'Asia/Kolkata' };
+  await core.createAlert('A', u, { cameraId: 'cam1', alertType: 'Person Down', message: 'A person has been lying still.' });
+  const down = fakes.pushes.at(-1);
+  assert.equal(down.android && down.android.priority, 'high');
+  assert.equal(down.notification.title, 'Person down');
+  assert.match(down.notification.body, /^Shop door: /);
+  await core.createAlert('A', u, { cameraId: 'cam1', alertType: 'Loitering', message: 'Someone is waiting.' });
+  const loiter = fakes.pushes.at(-1);
+  assert.equal(loiter.android, undefined, 'a normal alert is not urgent');
+  // A camera that belongs to somebody else never lends its name.
+  await db.collection('cameras').doc('cam2').set({ uid: 'B', name: 'Secret room' });
+  await core.createAlert('A', u, { cameraId: 'cam2', alertType: 'Person Down', message: 'x' });
+  assert.doesNotMatch(fakes.pushes.at(-1).notification.body, /Secret room/);
+});
+
+test('Wahab: the prompt carries the category status, payment rule, people rule, emergency rule and only consenting people', async () => {
+  await seedUser('M', { ...paid, selectedCategories: [6, 2] });
+  await seedPerson('p1', 'M', { name: 'Ramesh', lastInAt: Date.parse('2026-12-09T04:30:00Z') });
+  await seedPerson('p2', 'M', { name: 'NoConsent', consent: false });
+  await db.collection('alerts').add({ userUid: 'M', alertType: 'Person Down', message: 'x', created: Date.now(), createdAtExact: new Date().toISOString() });
+  const seen = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen }), async () => {
+    const r = await wahab('M', { message: 'Where is Ramesh?' });
+    assert.equal(r.status, 200);
+  });
+  const a = seen.find(s => s.role === 'answer');
+  const all = JSON.stringify([a.system, a.messages]);
+  assert.match(a.system, /PAYMENTS/);
+  assert.match(a.system, /Plans screen|Google Play/);
+  assert.match(a.system, /PEOPLE/);
+  assert.match(a.system, /real emergency/);
+  assert.match(a.system, /112/);
+  assert.match(a.system, /Roads and Streets[^\n]*Coming soon/i, 'the off category is named as Coming soon');
+  assert.match(all, /Ramesh/);
+  assert.doesNotMatch(all, /NoConsent/, 'a person without consent is never given to the AI');
+  assert.match(all, /Person Down/, 'the latest alerts are in the context');
+});
+
+test('Wahab: a question about a person is never answered from the cache', () => {
+  const rules = require('./aiRules');
+  assert.notEqual(rules.classify('Where is Ramesh?'), 'light');
+  assert.notEqual(rules.classify('Did anything happen today?'), 'light');
+  assert.equal(rules.classify('What can you do?'), 'light');
+});
+
+// ---- Daily report and notifications (10 Dec 2026) ----
+const PUSH = require('./config/push_text.json');
+const cronHeaders = () => ({ 'x-cron-secret': fakes.TEST_ENV.CRON_SECRET });
+const utcHour = () => new Date().getUTCHours();
+
+test('notifications: the push is in the customer language, by alert code; unknown language falls back to English', async () => {
+  const core = require('./core');
+  await seedUser('A', paid);
+  await core.createAlert('A', { fcmTokens: ['t1'], timezone: 'UTC', language: 'hi' }, { alertType: 'Intrusion', message: 'English text from the server' });
+  const hi = fakes.pushes.at(-1).notification;
+  assert.equal(hi.title, PUSH.hi.alert_type_intrusion);
+  assert.equal(hi.body, PUSH.hi.alert_msg_intrusion);
+  await core.createAlert('A', { fcmTokens: ['t1'], timezone: 'UTC', language: 'xx' }, { alertType: 'Intrusion', message: 'English text from the server' });
+  assert.equal(fakes.pushes.at(-1).notification.title, PUSH.en.alert_type_intrusion);
+  // A type without a translation keeps the server text.
+  await core.createAlert('A', { fcmTokens: ['t1'], timezone: 'UTC', language: 'hi' }, { alertType: 'Storage', message: 'Your storage is full.' });
+  assert.equal(fakes.pushes.at(-1).notification.body, 'Your storage is full.');
+});
+
+test('notifications: a muted type is saved in the alert list but sends no push; Person Down can never be muted', async () => {
+  const core = require('./core');
+  await seedUser('A', paid);
+  const u = { fcmTokens: ['t1'], timezone: 'UTC', notifySettings: { mutedTypes: ['loitering', 'person_down'] } };
+  const before = fakes.pushes.length;
+  await core.createAlert('A', u, { alertType: 'Loitering', message: 'x' });
+  assert.equal(fakes.pushes.length, before, 'no push for a muted type');
+  assert.equal((await db.collection('alerts').where('userUid', '==', 'A').get()).size, 1, 'the alert is still in the list');
+  await core.createAlert('A', u, { alertType: 'Person Down', message: 'x' });
+  assert.equal(fakes.pushes.length, before + 1, 'Person Down is always sent');
+  assert.equal(fakes.pushes.at(-1).android.priority, 'high');
+});
+
+test('notifications: quiet hours stop normal pushes but never an emergency', async () => {
+  const core = require('./core');
+  await seedUser('A', paid);
+  const h = utcHour();
+  const quiet = { fcmTokens: ['t1'], timezone: 'UTC', notifySettings: { quietEnabled: true, quietFrom: h, quietTo: (h + 1) % 24 } };
+  const before = fakes.pushes.length;
+  await core.createAlert('A', quiet, { alertType: 'Crowd', message: 'x' });
+  assert.equal(fakes.pushes.length, before, 'quiet: no push');
+  await core.createAlert('A', quiet, { alertType: 'Person Down', message: 'x' });
+  assert.equal(fakes.pushes.length, before + 1, 'quiet: an emergency still comes through');
+  const off = { ...quiet, notifySettings: { ...quiet.notifySettings, quietEnabled: false } };
+  await core.createAlert('A', off, { alertType: 'Crowd', message: 'x' });
+  assert.equal(fakes.pushes.length, before + 2, 'quiet hours off: sent');
+});
+
+test('notification settings: defaults, saving, checks, and Person Down is left out of the muted list', async () => {
+  await seedUser('A', paid);
+  const g = await call('GET', '/api/settings/notifications', { headers: tok('A') });
+  assert.equal(g.status, 200);
+  assert.deepEqual(g.body.settings, { mutedTypes: [], quietEnabled: false, quietFrom: 22, quietTo: 7, dailySummary: true, summaryHour: 21 });
+  assert.deepEqual(g.body.alwaysOn, ['person_down']);
+  const s = await call('POST', '/api/settings/notifications', { headers: tok('A'), body: { mutedTypes: ['Loitering', 'person_down'], quietEnabled: true, quietFrom: 23, quietTo: 6, dailySummary: false, summaryHour: 20 } });
+  assert.equal(s.status, 200);
+  assert.deepEqual(s.body.settings.mutedTypes, ['loitering']);
+  assert.equal(s.body.settings.dailySummary, false);
+  assert.equal(s.body.settings.summaryHour, 20);
+  assert.equal(((await db.collection('users').doc('A').get()).data()).dailyReportEnabled, false, 'the older report switch follows');
+  assert.equal((await call('POST', '/api/settings/notifications', { headers: tok('A'), body: { summaryHour: 24 } })).status, 400);
+  assert.equal((await call('POST', '/api/settings/notifications', { headers: tok('A'), body: { mutedTypes: ['made_up'] } })).status, 400);
+  assert.equal((await call('POST', '/api/settings/notifications', { headers: tok('A'), body: {} })).status, 400);
+  assert.equal((await call('GET', '/api/settings/notifications', {})).status, 401);
+  // Another customer is not changed.
+  await seedUser('B', paid);
+  assert.deepEqual((await call('GET', '/api/settings/notifications', { headers: tok('B') })).body.settings.mutedTypes, []);
+});
+
+test('notification test: needs a registered phone; the text is in the customer language and ignores mute and quiet hours', async () => {
+  await seedUser('A', { ...paid, language: 'hi', notifySettings: { mutedTypes: ['loitering'], quietEnabled: true, quietFrom: 0, quietTo: 23 } });
+  const none = await call('POST', '/api/notify/test', { headers: tok('A') });
+  assert.equal(none.status, 400);
+  await db.collection('users').doc('A').set({ fcmTokens: ['dev1'] }, { merge: true });
+  const ok = await call('POST', '/api/notify/test', { headers: tok('A') });
+  assert.equal(ok.status, 200);
+  assert.equal(fakes.pushes.at(-1).notification.title, PUSH.hi.push_test_title);
+  assert.equal((await call('POST', '/api/notify/test', {})).status, 401);
+});
+
+test('daily report: today and 7 days, per camera and per alert code, only my own data', async () => {
+  await seedUser('A', { ...paid, timezone: 'UTC' }); await seedUser('B', { ...paid, timezone: 'UTC' });
+  await db.collection('cameras').doc('c1').set({ uid: 'A', name: 'Shop door' });
+  await db.collection('cameras').doc('c9').set({ uid: 'B', name: 'Secret' });
+  const now = Date.now();
+  await db.collection('footfall').add({ uid: 'A', cameraId: 'c1', personCount: 3, vehicleCount: 1, created: now });
+  await db.collection('footfall').add({ uid: 'A', cameraId: 'c1', personCount: 2, vehicleCount: 0, created: now - 2 * DAY });
+  await db.collection('footfall').add({ uid: 'A', cameraId: 'c1', personCount: 9, vehicleCount: 0, created: now - 20 * DAY });
+  await db.collection('footfall').add({ uid: 'B', cameraId: 'c9', personCount: 50, vehicleCount: 0, created: now });
+  await db.collection('alerts').add({ userUid: 'A', cameraId: 'c1', alertType: 'Person Down', message: 'x', created: now });
+  await db.collection('alerts').add({ userUid: 'A', cameraId: 'c1', alertType: 'Intrusion', message: 'x', created: now });
+  const r = await call('GET', '/api/report/days', { headers: tok('A') });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.days.length, 8);
+  const today = r.body.days[0];
+  assert.equal(today.people, 3);
+  assert.equal(today.vehicles, 1);
+  assert.deepEqual(today.alerts, { person_down: 1, intrusion: 1 });
+  assert.equal(today.alertTotal, 2);
+  assert.deepEqual(today.cameras.map(c => [c.name, c.people, c.alerts]), [['Shop door', 3, 2]]);
+  assert.equal(r.body.days[2].people, 2);
+  assert.equal(r.body.days.reduce((n, d) => n + d.people, 0), 5, 'the 20-day-old and the other customer\'s counts are not in it');
+  assert.doesNotMatch(JSON.stringify(r.body), /Secret/);
+  const one = await call('GET', '/api/report/days?days=1', { headers: tok('A') });
+  assert.equal(one.body.days.length, 1);
+  assert.equal((await call('GET', '/api/report/days', {})).status, 401);
+  // A quiet day is just zeros, so the app can say "No events today".
+  const empty = await call('GET', '/api/report/days?days=1', { headers: tok('B') });
+  assert.equal(empty.body.days[0].people, 50);
+  await seedUser('C', paid);
+  const none = (await call('GET', '/api/report/days?days=1', { headers: tok('C') })).body.days[0];
+  assert.equal(none.people + none.alertTotal, 0);
+});
+
+test('daily summary: one push at the hour the customer chose, in their language; none when switched off or at another hour', async () => {
+  const h = utcHour();
+  await seedUser('A', { ...paid, timezone: 'UTC', language: 'hi', fcmTokens: ['t1'], notifySettings: { summaryHour: h } });
+  await seedUser('B', { ...paid, timezone: 'UTC', fcmTokens: ['t2'], notifySettings: { summaryHour: h, dailySummary: false } });
+  await seedUser('C', { ...paid, timezone: 'UTC', fcmTokens: ['t3'], notifySettings: { summaryHour: (h + 5) % 24 } });
+  await db.collection('footfall').add({ uid: 'A', cameraId: 'c1', personCount: 4, vehicleCount: 0, created: Date.now() });
+  const r = await call('POST', '/api/cron/daily-report', { headers: cronHeaders() });
+  assert.equal(r.status, 200);
+  const sent = fakes.pushes.filter(p => (p.tokens || []).length);
+  assert.equal(sent.length, 1, 'only customer A');
+  assert.deepEqual(sent[0].tokens, ['t1']);
+  assert.equal(sent[0].notification.title, PUSH.hi.push_summary_title);
+  assert.match(sent[0].notification.body, /4/);
+  // The same hour again does not send a second one.
+  const again = await call('POST', '/api/cron/daily-report', { headers: cronHeaders() });
+  assert.equal(again.status, 200);
+  assert.equal(fakes.pushes.filter(p => (p.tokens || []).length).length, 1);
+});
+
+test('daily summary: a quiet day says "No events today"; the default hour is 9 pm', async () => {
+  const core = require('./core');
+  assert.equal(core.notifyOf({}).summaryHour, 21);
+  const h = utcHour();
+  await seedUser('A', { ...paid, timezone: 'UTC', fcmTokens: ['t1'], notifySettings: { summaryHour: h } });
+  await call('POST', '/api/cron/daily-report', { headers: cronHeaders() });
+  const p = fakes.pushes.find(x => (x.tokens || []).includes('t1'));
+  assert.equal(p.notification.body, PUSH.en.push_summary_none);
+});
+
+test('push text: every language file has the same alert words as the app, and the placeholders match', () => {
+  for (const [lang, d] of Object.entries(PUSH)) {
+    for (const k of Object.keys(d)) assert.ok(PUSH.en[k], `${lang}.${k} is not an English key`);
+    if (d.push_summary_body) assert.ok(d.push_summary_body.includes('{people}') && d.push_summary_body.includes('{alerts}'), `${lang} summary placeholders`);
+  }
+  assert.ok(Object.keys(PUSH).length >= 15);
+});
+
+// ---- People with consent, Wahab and photos (10 Dec 2026, master prompt job 1) ----
+const { encryptText } = require('./core');
+const unit = i => { const v = new Array(128).fill(0); v[i % 128] = 1; return v; };
+const faceOf = (i, box) => ({ embedding: unit(i), box, detScore: 0.9 });
+const seedEnrolled = (id, uid, name, i, extra = {}) => db.collection('faces').doc(id).set({
+  uid, name, nameLower: name.toLowerCase(), role: 'family', kind: 'family', consent: true, consentTimestamp: '2026-12-01T10:00:00.000Z',
+  embEnc: encryptText(JSON.stringify(unit(i)), uid), ...extra
+});
+async function withEmbed(fn, faces) {
+  const fm = app.locals.faceMatch, old = fm.embed;
+  fm.embed = async () => ({ count: faces.length, faces });
+  try { return await fn(); } finally { fm.embed = old; }
+}
+
+test('people: relative and other are accepted, and there is no limit on the number of people', async () => {
+  await seedUser('A', paid);
+  for (let i = 0; i < 60; i++) await seedEnrolled('x' + i, 'A', 'Person ' + i, i);
+  await withEmbed(async () => {
+    for (const role of ['relative', 'other', 'family']) {
+      const r = await call('POST', '/api/facematch/enroll', { headers: tok('A'), body: { name: 'N ' + role, role, consent: 'true' }, files: [img()] });
+      assert.equal(r.status, 200, role + ' ' + JSON.stringify(r.body));
+    }
+  }, [faceOf(70, [0.1, 0.1, 0.2, 0.2])]);
+  const list = (await call('GET', '/api/facematch/list', { headers: tok('A') })).body;
+  assert.equal(list.count, 63, 'more than 50 people are kept');
+  assert.ok(list.people.some(p => p.kind === 'relative') && list.people.some(p => p.kind === 'other'));
+});
+
+test('people: identify names only the customer\'s own people and gives the position of each face', async () => {
+  await seedUser('A', paid); await seedUser('B', paid);
+  await seedEnrolled('p1', 'A', 'Shaik Ahmed', 1);
+  await seedEnrolled('pb', 'B', 'Other Customer Person', 2);
+  const faces = [faceOf(9, [0.7, 0.2, 0.1, 0.1]), faceOf(1, [0.4, 0.2, 0.1, 0.1]), faceOf(2, [0.05, 0.2, 0.1, 0.1])];
+  const r = await withEmbed(() => call('POST', '/api/facematch/identify', { headers: tok('A'), file: img() }), faces);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.facesFound, 3);
+  const byPos = Object.fromEntries(r.body.results.map(x => [x.fromLeft, x]));
+  assert.equal(byPos[2].person.name, 'Shaik Ahmed', 'the middle face is Shaik');
+  assert.equal(byPos[1].person, null, 'face 2 belongs to customer B and must not be named for A');
+  assert.equal(byPos[3].person, null);
+  assert.match(byPos[2].position, /second from the left of 3 faces/);
+});
+
+test('Wahab: a photo question is answered from the face check; only the matched person is named, others are "other person"', async () => {
+  await seedUser('A', paid);
+  await seedEnrolled('p1', 'A', 'Shaik Ahmed', 1);
+  await seedEnrolled('p2', 'A', 'Not In Photo', 5);
+  const faces = [faceOf(9, [0.7, 0.2, 0.1, 0.1]), faceOf(1, [0.4, 0.2, 0.1, 0.1])];
+  const seen = [];
+  let r;
+  await withEmbed(() => withAi({ anthropic: 'test-only' }, aiFake({ seen }), async () => {
+    r = await wahab('A', { message: 'Which one is Shaik Ahmed?' }, { files: [img()] });
+  }), faces);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const a = seen.find(s => s.role === 'answer');
+  const all = JSON.stringify([a.system, a.messages]);
+  assert.match(all, /faceCheck/);
+  assert.match(all, /second from the left of 2 faces/);
+  assert.match(all, /other person \(not named\)/);
+  assert.match(a.system, /consent list/);
+  assert.ok(r.body.faceMarks, 'boxes are returned for the app to draw');
+  const marks = r.body.faceMarks[0].faces;
+  assert.equal(marks.filter(f => f.name === 'Shaik Ahmed').length, 1);
+  assert.equal(marks.filter(f => f.name === null).length, 1, 'the unknown face has no name');
+  assert.equal(r.body.actions, undefined, 'a match was found: no add-person button');
+});
+
+test('Wahab: nobody matched or nobody enrolled -> the app is told to offer Add person', async () => {
+  await seedUser('A', paid); await seedUser('N', paid);
+  await seedEnrolled('p1', 'A', 'Shaik Ahmed', 1);
+  const faces = [faceOf(9, [0.4, 0.2, 0.1, 0.1])];
+  await withEmbed(() => withAi({ anthropic: 'test-only' }, aiFake({}), async () => {
+    const a = await wahab('A', { message: 'Where is Shaik Ahmed in this photo?' }, { files: [img()] });
+    assert.equal(a.status, 200);
+    assert.deepEqual(a.body.actions, ['add_person']);
+    const n = await wahab('N', { message: 'Which one is Ravi?' }, { files: [img()] });
+    assert.equal(n.status, 200);
+    assert.deepEqual(n.body.actions, ['add_person']);
+  }), faces);
+});
+
+test('Wahab: a camera question uses the newest sighting (camera name and time) and returns an Open camera button; no sighting means no camera is invented', async () => {
+  await seedUser('A', paid);
+  await seedEnrolled('p1', 'A', 'Shaik Ahmed', 1);
+  await seedEnrolled('p2', 'A', 'Nobody Seen', 2);
+  await db.collection('face_events').doc('A__p1').set({ uid: 'A', personId: 'p1', cameraId: 'cam1', cameraName: 'Shop door', at: Date.parse('2026-12-10T08:15:00Z'), score: 0.8, needsConfirm: false });
+  const seen = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen }), async () => {
+    const r = await wahab('A', { message: 'Where is Shaik Ahmed now?' });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.body.openCameras.map(c => c.camera), ['Shop door']);
+    const none = await wahab('A', { message: 'Where is Nobody Seen now?' });
+    assert.equal(none.body.openCameras, undefined);
+  });
+  const all = JSON.stringify(seen.filter(s => s.role === 'answer').map(s => [s.system, s.messages]));
+  assert.match(all, /lastSeenOnCamera/);
+  assert.match(all, /Shop door/);
+});
+
+test('people: the faces tool on a camera frame records where a known person was seen; the last-seen route and delete follow it', async () => {
+  await seedUser('A', paid); await seedUser('B', paid);
+  await seedEnrolled('p1', 'A', 'Shaik Ahmed', 1);
+  await db.collection('cameras').doc('cam1').set({ uid: 'A', name: 'Shop door' });
+  const down = { objects: [{ label: 'person', confidence: 0.9, box: [0.2, 0.2, 0.4, 0.9] }] };
+  const fm = app.locals.faceMatch;
+  const oldEmbed = fm.embed;
+  fm.embed = async () => ({ count: 1, faces: [faceOf(1, [0.3, 0.2, 0.1, 0.1])] });
+  const oldDetect = app.locals.detectBoxes;
+  app.locals.detectBoxes = async () => down;
+  try {
+    const r = await call('POST', '/api/watch/frame', { headers: tok('A'), body: { cameraId: 'cam1', tools: 'faces' }, file: img() });
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.knownPeopleSeen, 1);
+  } finally { fm.embed = oldEmbed; app.locals.detectBoxes = oldDetect; }
+  const ls = (await call('GET', '/api/facematch/p1/last-seen', { headers: tok('A') })).body;
+  assert.equal(ls.seenOnCamera, true);
+  assert.equal(ls.camera.name, 'Shop door');
+  assert.ok(ls.seenAt);
+  assert.equal((await call('GET', '/api/facematch/p1/last-seen', { headers: tok('B') })).status, 404);
+  await call('DELETE', '/api/facematch/p1', { headers: tok('A') });
+  assert.equal((await db.collection('face_events').doc('A__p1').get()).exists, false, 'the sighting goes with the person');
+});
+
+// ---- Person Down (master prompt job 7c): detection -> urgent alert with camera name and an encrypted picture ----
+test('Person Down: a lying person sends ONE alert with the camera name and an encrypted picture; only the owner and holders can open it', async () => {
+  const core = require('./core');
+  await seedUser('A', { ...paid, fcmTokens: ['tokA'], timezone: 'Asia/Kolkata' });
+  await seedUser('B', paid);
+  await db.collection('cameras').doc('cam1').set({ uid: 'A', name: 'Shop door' });
+  const lying = { objects: [{ label: 'person', confidence: 0.9, box: [0.2, 0.5, 0.6, 0.7] }] };
+  const oldDetect = app.locals.detectBoxes;
+  const realNow = Date.now;
+  let t = realNow();
+  Date.now = () => t;
+  app.locals.detectBoxes = async () => lying;
+  const picture = { buffer: Buffer.from('JPEG-BYTES-OF-THE-FALL'), size: 22, mimetype: 'image/jpeg', originalname: 'f.jpg' };
+  const before = fakes.pushes.length;
+  let sent = 0;
+  try {
+    for (let i = 0; i < 4; i++) {
+      const r = await call('POST', '/api/watch/frame', { headers: tok('A'), body: { cameraId: 'cam1', tools: 'down', downSeconds: '15' }, file: picture });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      if (r.body.alerts && r.body.alerts.down) sent++;
+      t += 10000;
+    }
+  } finally { Date.now = realNow; app.locals.detectBoxes = oldDetect; }
+  assert.equal(sent, 1, 'exactly one alert for the same fall');
+  assert.equal(fakes.pushes.length, before + 1);
+  const push = fakes.pushes.at(-1);
+  assert.equal(push.android && push.android.priority, 'high', 'urgent push');
+  assert.match(push.notification.body, /^Shop door: /, 'the camera name is in the push');
+  // The alert in the list carries only a picture id; the picture itself is stored encrypted.
+  const list = (await call('GET', '/api/alert/list', { headers: tok('A') })).body.alerts.filter(a => a.alertType === 'Person Down');
+  assert.equal(list.length, 1);
+  assert.equal(list[0].cameraName, 'Shop door');
+  assert.ok(list[0].snapshotId, 'the alert has a picture id');
+  const raw = (await db.collection('alert_snapshots').doc(list[0].snapshotId).get()).data();
+  assert.ok(raw.expiresAt, 'the picture has an end date');
+  assert.ok(!Buffer.from(raw.data, 'base64').includes('JPEG-BYTES'), 'the stored picture is encrypted');
+  const ok = await call('GET', '/api/alert/snapshot/' + list[0].snapshotId, { headers: tok('A') });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers['Content-Type'], 'image/jpeg');
+  assert.equal(Buffer.from(ok.body).toString(), 'JPEG-BYTES-OF-THE-FALL');
+  // Another customer, a bad id and a missing id never get the picture.
+  assert.equal((await call('GET', '/api/alert/snapshot/' + list[0].snapshotId, { headers: tok('B') })).status, 404);
+  assert.equal((await call('GET', '/api/alert/snapshot/a.b', { headers: tok('A') })).status, 400);
+  assert.equal((await call('GET', '/api/alert/snapshot/abcdef123456', { headers: tok('A') })).status, 404);
+  assert.equal((await call('GET', '/api/alert/snapshot/' + list[0].snapshotId)).status, 401);
+  // A picture that is too big is skipped but the alert is still sent.
+  await core.createAlert('A', { fcmTokens: [], timezone: 'Asia/Kolkata' }, { cameraId: 'cam1', alertType: 'Person Down', message: 'x', snapshot: Buffer.alloc(700 * 1024) });
+  const big = (await db.collection('alerts').where('userUid', '==', 'A').get()).docs.map(d => d.data()).filter(a => a.message === 'x');
+  assert.equal(big.length, 1);
+  assert.equal(big[0].snapshotId, undefined);
+  // An old picture is removed by the daily cleanup.
+  await db.collection('alert_snapshots').doc('old1').set({ uid: 'A', data: 'x', expiresAt: new Date(Date.now() - 1000) });
+  const clean = await call('POST', '/api/cron/watch-cleanup', { headers: { 'x-cron-secret': fakes.TEST_ENV.CRON_SECRET } });
+  assert.equal(clean.status, 200);
+  assert.equal((await db.collection('alert_snapshots').doc('old1').get()).exists, false);
+  // Erasing the account removes the pictures.
+  await core.eraseUserData('A');
+  assert.equal((await db.collection('alert_snapshots').where('uid', '==', 'A').get()).size, 0);
+});
+
+// ---- App holders (10 Dec 2026, master prompt job 2) ----
+const PH = '+919812345678';
+const invite = (uid, body) => call('POST', '/api/team/invite', { headers: tok(uid), body });
+const asHolder = (uid, phone) => ({ headers: tok(uid, phone) });
+// An owner "O" with a paid plan, one camera and one person; holder "H" invited by phone and linked.
+async function holderWorld() {
+  await seedUser('O', { ...paid, name: 'Owner Name', countryCode: '+91' });
+  await db.collection('cameras').doc('cam1').set({ uid: 'O', name: 'Shop door', channelName: 'chO', rtspEnc: 'secret', created: Date.now() });
+  await db.collection('faces').doc('p1').set({ uid: 'O', name: 'Shaik Ahmed', role: 'family', kind: 'family', consent: true, embEnc: 'x' });
+  const inv = await invite('O', { name: 'Holder Two', phone: PH, email: '' });
+  assert.equal(inv.status, 200, JSON.stringify(inv.body));
+  const acc = await call('POST', '/api/team/accept', { ...asHolder('H', PH), body: { id: inv.body.id } });
+  assert.equal(acc.status, 200, JSON.stringify(acc.body));
+  return inv.body.id;
+}
+
+test('holders: at most 3 app holders including the main owner; invite by phone or email; no duplicates; not yourself', async () => {
+  await seedUser('O', { ...paid, countryCode: '+91' });
+  assert.equal((await invite('O', { name: 'No contact' })).status, 400, 'a phone or an email is needed');
+  assert.equal((await invite('O', { name: 'Me', email: 'O@example.test' })).status, 400, 'cannot invite yourself');
+  const one = await invite('O', { name: 'One', phone: '9812345678' });
+  assert.equal(one.status, 200);
+  assert.deepEqual(one.body.appHolders, { used: 2, max: 3 });
+  const saved = (await db.collection('team_holders').doc(one.body.id).get()).data();
+  assert.equal(saved.phoneNorm, '+919812345678', 'no plus sign: the owner\'s country code is used');
+  assert.equal(saved.status, 'invited');
+  assert.equal((await invite('O', { name: 'Again', phone: '+91 98123 45678' })).status, 409, 'same number twice');
+  const two = await invite('O', { name: 'Two', email: 'two@example.test' });
+  assert.equal(two.status, 200);
+  const three = await invite('O', { name: 'Three', email: 'three@example.test' });
+  assert.equal(three.status, 400);
+  assert.match(three.body.error, /Maximum 3 app holders/);
+  const list = (await call('GET', '/api/team/list', { headers: tok('O') })).body;
+  assert.deepEqual(list.appHolders, { used: 3, max: 3 });
+  assert.equal(list.role, 'owner');
+  assert.equal(list.holders.length, 2);
+  assert.equal(list.holders[0].status, 'invited');
+});
+
+test('holders: only the invited login can accept (verified phone or verified email); a stranger cannot', async () => {
+  await seedUser('O', { ...paid });
+  const byPhone = (await invite('O', { name: 'By phone', phone: PH })).body.id;
+  const byMail = (await invite('O', { name: 'By mail', email: 'M@example.test' })).body.id;
+  // nobody else sees the invitation
+  assert.deepEqual((await call('GET', '/api/team/invites', asHolder('X', '+919000000000'))).body.invites, []);
+  assert.equal((await call('POST', '/api/team/accept', { ...asHolder('X', '+919000000000'), body: { id: byPhone } })).status, 404);
+  // the right phone sees it, with the owner's name and nothing more
+  const seen = await call('GET', '/api/team/invites', asHolder('H', PH));
+  assert.deepEqual(seen.body.invites.map(i => Object.keys(i).sort()), [['created', 'id', 'ownerName']]);
+  // an email that is not verified is refused, a verified one is accepted
+  assert.deepEqual((await call('GET', '/api/team/invites', { headers: tok('M_nv') })).body.invites, [], 'unverified email, and "M_nv@..." is another address anyway');
+  assert.equal((await call('POST', '/api/team/accept', { headers: tok('M'), body: { id: byMail } })).status, 200);
+  assert.equal((await call('POST', '/api/team/accept', { headers: tok('M'), body: { id: byMail } })).status, 403, 'a linked holder cannot accept again (holder routes are limited)');
+  assert.equal((await db.collection('team_links').doc('M').get()).data().ownerUid, 'O');
+  assert.equal((await db.collection('team_holders').doc(byMail).get()).data().status, 'active');
+});
+
+test('holders: a login that has its own plan cannot join; one login cannot join two accounts', async () => {
+  await seedUser('O', { ...paid }); await seedUser('O2', { ...paid });
+  await seedUser('H', { ...paid }); // H already pays for its own account
+  const inv = (await invite('O', { name: 'H', phone: PH })).body.id;
+  assert.equal((await call('POST', '/api/team/accept', { ...asHolder('H', PH), body: { id: inv } })).status, 409);
+  await db.collection('users').doc('H').set({ isPro: false, planExpiry: 0 }, { merge: true });
+  assert.equal((await call('POST', '/api/team/accept', { ...asHolder('H', PH), body: { id: inv } })).status, 200);
+  const inv2 = (await invite('O2', { name: 'H', phone: PH })).body.id;
+  assert.equal((await call('POST', '/api/team/accept', { ...asHolder('H', PH), body: { id: inv2 } })).status, 403, 'already linked: a holder cannot join a second account');
+});
+
+test('holders: a holder sees the owner\'s cameras, alerts, reports, people names and can use Wahab and the Emergency button', async () => {
+  await holderWorld();
+  await db.collection('alerts').add({ userUid: 'O', alertType: 'Loitering', message: 'x', created: Date.now(), createdAtExact: new Date().toISOString() });
+  const h = asHolder('H', PH);
+  const cams = await call('GET', '/api/cameras/list', h);
+  assert.equal(cams.status, 200);
+  assert.equal(cams.body.cameras ? cams.body.cameras.length : cams.body.length, 1);
+  assert.doesNotMatch(JSON.stringify(cams.body), /secret/, 'camera credentials are never sent');
+  assert.equal((await call('GET', '/api/alert/list', h)).status, 200);
+  assert.equal((await call('GET', '/api/report/days', h)).status, 200);
+  assert.equal((await call('GET', '/api/facematch/list', h)).body.people[0].name, 'Shaik Ahmed');
+  assert.equal((await call('POST', '/api/emergency/action', { ...h, body: { emergencyType: 'Fall' } })).status, 200);
+  const me = (await call('GET', '/api/team/me', h)).body;
+  assert.equal(me.role, 'holder');
+  assert.equal(me.ownerName, 'Owner Name');
+  assert.deepEqual(me.permissions, []);
+  // live view: viewer only, even when the holder asks for a publisher token
+  const live = await call('POST', '/api/agora/token', { ...h, body: { channelName: 'chO', role: 'publisher' } });
+  assert.equal(live.status, 200);
+  assert.equal(live.body.role, 'viewer');
+});
+
+test('holders: plan, payment, delete, faces, team and account actions are refused on the server', async () => {
+  await holderWorld();
+  await call('POST', '/api/facematch/enroll', { headers: tok('O'), body: {}, files: [] }); // (no-op, shows owner routes still work)
+  const h = asHolder('H', PH);
+  const refused = async (method, url, body) => {
+    const r = await call(method, url, { ...h, body: body || {} });
+    assert.equal(r.status, 403, `${method} ${url} -> ${r.status}`);
+    assert.equal(r.body.code, 'HOLDER_NOT_ALLOWED', `${method} ${url}`);
+  };
+  for (const [m, u] of [
+    ['GET', '/api/storage/status'], ['GET', '/api/extras/my'], ['POST', '/api/payment/calculate'], ['POST', '/api/payment/subscribe'],
+    ['POST', '/api/play/verify'], ['POST', '/api/storage/buy-extra'], ['POST', '/api/cameras/set-count'], ['POST', '/api/cameras/add'],
+    ['DELETE', '/api/cameras/cam1'], ['DELETE', '/api/offline/x'], ['POST', '/api/facematch/enroll'], ['DELETE', '/api/facematch/p1'],
+    ['POST', '/api/team/invite'], ['POST', '/api/team/add-holder'], ['POST', '/api/team/add-staff'], ['DELETE', '/api/team/holder/x'],
+    ['POST', '/api/team/holder/x/permissions'], ['POST', '/api/user/delete'], ['GET', '/api/user/export'], ['POST', '/api/categories/select'],
+    ['GET', '/api/support/tickets'], ['POST', '/api/support/chat'], ['POST', '/api/settings/notifications'], ['POST', '/api/settings/alerts'],
+    ['GET', '/api/team/invites'], ['POST', '/api/team/accept'], ['POST', '/api/location/update'], ['POST', '/api/vault/lock']
+  ]) await refused(m, u, m === 'POST' && u === '/api/user/delete' ? { confirm: 'DELETE' } : {});
+  // nothing was changed
+  assert.equal((await db.collection('cameras').doc('cam1').get()).exists, true);
+  assert.equal((await db.collection('faces').doc('p1').get()).exists, true);
+  assert.equal((await db.collection('users').doc('O').get()).data().deletionStatus, undefined, 'the owner\'s account was not marked for deletion');
+});
+
+test('holders: every route that needs a login and is not on the holder list is refused for a holder (default deny)', async () => {
+  await holderWorld();
+  const { HOLDER_ROUTES } = require('./core');
+  const open = [];
+  for (const r of app.routes()) {
+    const key = r.method + ' ' + r.path;
+    if (PUBLIC.has(key) || CRON(r) || r.path.startsWith('/api/owner') || r.path === '/api/play/webhook') continue;
+    if (Object.prototype.hasOwnProperty.call(HOLDER_ROUTES, key)) continue;
+    const res = await call(r.method, fill(r.path), { ...asHolder('H', PH), body: {} });
+    if (res.status !== 403 || res.body.code !== 'HOLDER_NOT_ALLOWED') open.push(`${key} -> ${res.status}`);
+  }
+  assert.deepEqual(open, []);
+});
+
+test('holders: home data and the full box hide the plan, storage, payment and other holders\' details from a holder', async () => {
+  await holderWorld();
+  await invite('O', { name: 'Third Person', email: 'third@example.test', phone: '+919000011111' });
+  await db.collection('team_staff').add({ ownerUid: 'O', name: 'Guard', phone: '+919111111111', role: 'Guard' });
+  const h = asHolder('H', PH);
+  const home = (await call('GET', '/api/home/data', h)).body;
+  assert.equal(home.subscription.planExpiry, undefined);
+  assert.equal(typeof home.subscription.active, 'boolean');
+  const ownerHome = (await call('GET', '/api/home/data', { headers: tok('O') })).body;
+  assert.ok(ownerHome.subscription.planExpiry, 'the owner still sees it');
+  const box = (await call('GET', '/api/user/full-box', h)).body;
+  assert.equal(box.role, 'holder');
+  assert.equal(box.storage, undefined);
+  assert.equal(box.subscription, undefined);
+  assert.equal(box.team.holders.length, 1, 'only the holder\'s own entry');
+  assert.doesNotMatch(JSON.stringify(box), /third@example|9000011111|9111111111|secret/);
+  const list = (await call('GET', '/api/team/list', h)).body;
+  assert.equal(list.role, 'holder');
+  assert.equal(list.holders.length, 1);
+  assert.equal(list.staff[0].phone, undefined, 'staff phone numbers stay private');
+  assert.deepEqual(list.appHolders, { used: 3, max: 3 });
+});
+
+test('holders: each login has its own private Wahab chat; the profile calls never touch the owner\'s account', async () => {
+  await holderWorld();
+  const h = asHolder('H', PH);
+  await withAi({ anthropic: 'test-only' }, aiFake({ haiku: 'ok' }), async () => {
+    assert.equal((await call('POST', '/api/wahab/chat', { headers: tok('O'), body: { message: 'Owner private question about sales' } })).status, 200);
+    assert.equal((await call('POST', '/api/wahab/chat', { ...h, body: { message: 'Holder private question about staff' } })).status, 200);
+  });
+  const ownerChat = JSON.stringify((await call('GET', '/api/chat/history', { headers: tok('O') })).body);
+  const holderChat = JSON.stringify((await call('GET', '/api/chat/history', h)).body);
+  assert.match(ownerChat, /Owner private question/);
+  assert.doesNotMatch(ownerChat, /Holder private question/);
+  assert.match(holderChat, /Holder private question/);
+  assert.doesNotMatch(holderChat, /Owner private question/);
+  // profile calls change the holder's own record only
+  await call('POST', '/api/auth/init-profile', { ...h, body: { language: 'hi' } });
+  const up = await call('POST', '/api/auth/update-profile', { ...h, body: { name: 'Holder Name' } });
+  assert.equal(up.status, 200);
+  assert.equal((await db.collection('users').doc('O').get()).data().name, 'Owner Name');
+  assert.equal((await db.collection('users').doc('H').get()).data().name, 'Holder Name');
+  assert.equal((await db.collection('users').doc('H').get()).data().isPro, undefined, 'a holder\'s own record has no plan');
+});
+
+test('holders: the owner can switch on extras for a holder (cameras, faces, delete, plan); only the owner can', async () => {
+  const id = await holderWorld();
+  const h = asHolder('H', PH);
+  assert.equal((await call('DELETE', '/api/cameras/cam1', h)).status, 403);
+  assert.equal((await call('POST', `/api/team/holder/${id}/permissions`, { ...h, body: { permissions: ['delete'] } })).status, 403, 'a holder cannot give themselves rights');
+  assert.equal((await call('POST', `/api/team/holder/${id}/permissions`, { headers: tok('B'), body: { permissions: ['delete'] } })).status, 404, 'another customer cannot');
+  const set = await call('POST', `/api/team/holder/${id}/permissions`, { headers: tok('O'), body: { permissions: ['delete', 'plan', 'root', 'view'] } });
+  assert.deepEqual(set.body.permissions, ['delete', 'plan']);
+  assert.equal((await call('GET', '/api/storage/status', h)).status, 200, 'plan extra');
+  assert.equal((await call('DELETE', '/api/cameras/cam1', h)).status, 200, 'delete extra');
+  assert.equal((await call('POST', '/api/facematch/enroll', { ...h, body: {}, files: [] })).status, 403, 'faces is still off');
+  assert.equal((await call('GET', '/api/home/data', h)).body.subscription.planExpiry > 0, true);
+});
+
+test('holders: removing a holder ends access at once and takes their phone out of the alert list; a holder can leave', async () => {
+  const id = await holderWorld();
+  const h = asHolder('H', PH);
+  assert.equal((await call('POST', '/api/alert/register-token', { ...h, body: { fcmToken: 'holder-phone' } })).status, 200);
+  assert.equal((await call('POST', '/api/alert/register-token', { headers: tok('O'), body: { fcmToken: 'owner-phone' } })).status, 200);
+  assert.deepEqual((await db.collection('users').doc('O').get()).data().fcmTokens.sort(), ['holder-phone', 'owner-phone']);
+  assert.equal((await call('GET', '/api/team/me', h)).body.role, 'holder');
+  // a stranger cannot remove, a holder cannot remove
+  assert.equal((await call('DELETE', `/api/team/holder/${id}`, { headers: tok('B') })).status, 404);
+  assert.equal((await call('DELETE', `/api/team/holder/${id}`, h)).status, 403);
+  const del = await call('DELETE', `/api/team/holder/${id}`, { headers: tok('O') });
+  assert.equal(del.status, 200);
+  assert.equal((await db.collection('team_links').doc('H').get()).exists, false);
+  assert.deepEqual((await db.collection('users').doc('O').get()).data().fcmTokens, ['owner-phone']);
+  // the very next request of the removed holder works on their OWN (empty) account, not on the owner's
+  const after = await call('GET', '/api/team/me', h);
+  assert.equal(after.body.role, 'owner');
+  const cams = (await call('GET', '/api/cameras/list', h)).body;
+  assert.equal((cams.cameras || cams).length, 0);
+  assert.equal((await call('GET', '/api/team/list', { headers: tok('O') })).body.holders.length, 0);
+  // leaving: invite again, accept, leave
+  const inv = (await invite('O', { name: 'Holder Two', phone: PH })).body.id;
+  assert.equal((await call('POST', '/api/team/accept', { ...h, body: { id: inv } })).status, 200);
+  assert.equal((await call('POST', '/api/team/leave', h)).status, 200);
+  assert.equal((await call('GET', '/api/team/me', h)).body.role, 'owner');
+  assert.equal((await db.collection('team_holders').doc(inv).get()).exists, false);
+  assert.equal((await call('POST', '/api/team/leave', { headers: tok('O') })).status, 400, 'the owner cannot "leave"');
+});
+
+test('holders: deleting the owner\'s account also ends the links and erases the holders\' chats', async () => {
+  await holderWorld();
+  await db.collection('chats').add({ uid: 'H', role: 'user', message: 'x', created: 1 });
+  await db.collection('chats').add({ uid: 'Z', role: 'user', message: 'x', created: 1 });
+  await require('./core').eraseUserData('O');
+  assert.equal((await db.collection('team_links').doc('H').get()).exists, false);
+  assert.equal((await db.collection('chats').where('uid', '==', 'H').get()).size, 0);
+  assert.equal((await db.collection('chats').where('uid', '==', 'Z').get()).size, 1, 'other people\'s chats stay');
 });

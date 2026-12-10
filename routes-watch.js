@@ -48,6 +48,7 @@ module.exports = function register(app, core) {
 
   // General settings
   const WATCH_MIN_GAP_SEC = envInt('WATCH_MIN_GAP_SEC', 3);                   // frames from one camera must be at least this far apart
+  const FACE_GAP_SEC = envInt('FACE_GAP_SEC', 20);                          // the faces tool checks one camera at most this often
   const WATCH_MAX_PER_MIN = envInt('WATCH_MAX_PER_MIN', 30);                  // frames per minute for one customer
   const MAX_ALERTS_PER_HOUR = envInt('WATCH_MAX_ALERTS_PER_HOUR', 10);        // alerts per camera per hour, so the owner is not flooded
   const MAX_BAG_TRACKS = 20;
@@ -90,10 +91,12 @@ module.exports = function register(app, core) {
     } finally { clearTimeout(timer); }
   }
 
+  app.locals.detectBoxes = detectBoxes; // a test can replace it
+
   function parseTools(value) {
     const list = String(value || 'bag,loiter').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
-    if (!list.length || list.some(t => t !== 'bag' && t !== 'loiter' && t !== 'down')) throw httpError(400, 'tools must be bag, loiter, down or a mix such as bag,loiter (default is bag,loiter)');
-    return { bag: list.includes('bag'), loiter: list.includes('loiter'), down: list.includes('down') };
+    if (!list.length || list.some(t => t !== 'bag' && t !== 'loiter' && t !== 'down' && t !== 'faces')) throw httpError(400, 'tools must be bag, loiter, down, faces or a mix such as bag,loiter (default is bag,loiter)');
+    return { bag: list.includes('bag'), loiter: list.includes('loiter'), down: list.includes('down'), faces: list.includes('faces') };
   }
 
   // zone = "x1,y1,x2,y2" as fractions of the picture (0 to 1). Loitering and Person Down are only checked inside it.
@@ -156,7 +159,7 @@ module.exports = function register(app, core) {
     const state = snap.exists ? (snap.data() || {}) : {};
     if (state.lastFrameMs && now - state.lastFrameMs < WATCH_MIN_GAP_SEC * 1000) throw httpError(429, 'Frames are coming too fast for this camera');
 
-    const out = await detectBoxes(req.file);
+    const out = await app.locals.detectBoxes(req.file);
     const objects = Array.isArray(out.objects) ? out.objects.filter(o => o && validBox(o.box)) : [];
     const byConfidence = (a, b) => (b.confidence || 0) - (a.confidence || 0);
 
@@ -166,12 +169,12 @@ module.exports = function register(app, core) {
     const alertLog = (Array.isArray(state.alertLog) ? state.alertLog : []).filter(ms => now - ms < 3600000);
     let suppressed = 0;
     // Sends one alert for a group of notes. It is marked as sent only if the alert system accepted it, so a failure is tried again on the next frame.
-    async function raise(alertType, message, group) {
+    async function raise(alertType, message, group, withPicture) {
       if (!group.length) return false;
       if (alertLog.length >= MAX_ALERTS_PER_HOUR) { group.forEach(t => { t.alerted = true; }); suppressed += group.length; return false; }
       try {
         if (typeof createAlert !== 'function') throw new Error('createAlert is not available');
-        await createAlert(uid, req.userDoc || {}, { alertType, message });
+        await createAlert(uid, req.userDoc || {}, { cameraId, alertType, message, ...(withPicture && req.file ? { snapshot: req.file.buffer } : {}) });
         alertLog.push(now);
         group.forEach(t => { t.alerted = true; t.alertedMs = now; });
         return true;
@@ -284,10 +287,27 @@ module.exports = function register(app, core) {
       downTracks = next.slice(0, MAX_DOWN_TRACKS);
       const howLong = downSec < 90 ? `${downSec} seconds` : `${Math.round(downSec / 60)} minute(s)`;
       const who = toAlert.length > 1 ? `${toAlert.length} people have` : 'A person has';
-      downAlertSent = await raise('Person Down', `${who} been lying on the floor without moving for about ${howLong} on camera ${cameraId}. This may be a fall. Please check at once.`, toAlert);
+      downAlertSent = await raise('Person Down', `${who} been lying on the floor without moving for about ${howLong} on camera ${cameraId}. This may be a fall. Please check at once.`, toAlert, true);
     }
 
-    await ref.set({ uid, cameraId, bagTracks, personTracks, downTracks, alertLog, lastFrameMs: now, updated: now, expiresAt: new Date(now + 2 * 86400000) });
+    // ---------- Known people (consent list): remember which camera saw them last ----------
+    // Only when the customer switched the faces tool on for this camera, only when a person is in the frame, and at most once
+    // every FACE_GAP_SEC seconds per camera (each check is one call to the face service).
+    let facesMatched = null, lastFaceMs = state.lastFaceMs || 0;
+    const faceApi = app.locals.faceMatch;
+    if (tools.faces && faceApi && personObjs.length && now - lastFaceMs >= FACE_GAP_SEC * 1000) {
+      try {
+        const cam = await db.collection('cameras').doc(cameraId).get();
+        const cameraName = cam.exists && cam.data().uid === uid ? String(cam.data().name || '').slice(0, 60) : '';
+        const r = await faceApi.sightFrame(uid, cameraId, cameraName, req.file, now);
+        facesMatched = r.matched;
+        lastFaceMs = now;
+      } catch (e) {
+        console.warn('[watch] face check failed:', e.message);
+      }
+    }
+
+    await ref.set({ uid, cameraId, bagTracks, personTracks, downTracks, alertLog, lastFrameMs: now, lastFaceMs, updated: now, expiresAt: new Date(now + 2 * 86400000) });
 
     res.json({
       tools: Object.keys(tools).filter(k => tools[k]),
@@ -298,6 +318,7 @@ module.exports = function register(app, core) {
       alertSent: bagAlertSent || loiterAlertSent || downAlertSent,
       alerts: { bag: bagAlertSent, loiter: loiterAlertSent, down: downAlertSent },
       alertsHeldBack: suppressed,
+      ...(facesMatched !== null ? { knownPeopleSeen: facesMatched } : {}),
       note: 'This is a helper, not a guarantee. Please check the camera yourself.'
     });
   }));

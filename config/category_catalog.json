@@ -1,0 +1,555 @@
+{
+ "version": 1,
+ "tools": {
+  "1": {
+   "name": "Face Matching (Consent Based)",
+   "status": "live"
+  },
+  "2": {
+   "name": "Number Plate Recognition ANPR",
+   "status": "off"
+  },
+  "3": {
+   "name": "Person Detection and Counting",
+   "status": "live"
+  },
+  "4": {
+   "name": "Intrusion Detection",
+   "status": "beta"
+  },
+  "5": {
+   "name": "Loitering Detection",
+   "status": "live"
+  },
+  "6": {
+   "name": "Person Down Detection (Possible Fall)",
+   "status": "live"
+  },
+  "7": {
+   "name": "Fire and Smoke Detection",
+   "status": "off"
+  },
+  "8": {
+   "name": "Weapon Detection",
+   "status": "off"
+  },
+  "9": {
+   "name": "Vehicle Detection",
+   "status": "live"
+  },
+  "10": {
+   "name": "Crowd Detection",
+   "status": "live"
+  },
+  "11": {
+   "name": "Unattended Baggage Detection",
+   "status": "live"
+  },
+  "12": {
+   "name": "Audio Anomaly Scream Detection",
+   "status": "off"
+  },
+  "13": {
+   "name": "Visitor Background Intelligence",
+   "status": "off"
+  },
+  "14": {
+   "name": "Offline Revive and Rewind",
+   "status": "beta"
+  },
+  "15": {
+   "name": "QR Generator and Scanner",
+   "status": "live"
+  },
+  "16": {
+   "name": "Camera Health Monitoring",
+   "status": "live"
+  },
+  "17": {
+   "name": "Camera Placement Advisor",
+   "status": "beta"
+  },
+  "18": {
+   "name": "Live Location and Status Share",
+   "status": "beta"
+  },
+  "19": {
+   "name": "Proof Capsule with Time Window",
+   "status": "beta"
+  },
+  "20": {
+   "name": "Encrypted Capsule Save",
+   "status": "live"
+  },
+  "21": {
+   "name": "Smart Search and Loyal Customer History",
+   "status": "off"
+  },
+  "22": {
+   "name": "Staff Attendance (Selfie Check-in)",
+   "status": "live"
+  }
+ },
+ "categories": [
+  {
+   "id": 1,
+   "name": "Home and Residential",
+   "place": "home",
+   "subs": [
+    "Apartments",
+    "Flats",
+    "Houses",
+    "Independent House",
+    "Small House",
+    "Villas",
+    "Bungalow",
+    "Row House",
+    "Gated Society",
+    "Slums and Lanes",
+    "Farmhouse",
+    "Hostel and PG",
+    "Rented Room",
+    "Elderly Care at Home",
+    "Baby Room",
+    "Home Office",
+    "Terrace and Garden",
+    "Garage and Parking"
+   ],
+   "needs": [
+    3,
+    6,
+    4,
+    16
+   ],
+   "later": [
+    7,
+    12
+   ],
+   "status": "beta",
+   "alerts": [
+    "person_down",
+    "intrusion",
+    "camera_offline"
+   ]
+  },
+  {
+   "id": 2,
+   "name": "Education and Learning",
+   "place": "learn",
+   "subs": [
+    "Schools",
+    "Primary Schools",
+    "Playschools and Nurseries",
+    "Colleges",
+    "Universities",
+    "Coaching Centres",
+    "Tuition Classes",
+    "Skill Training Centres",
+    "Computer Institutes",
+    "Music and Dance Classes",
+    "Madrasa and Religious Schools",
+    "Hostels",
+    "Labs",
+    "Libraries",
+    "Day Care",
+    "School Buses"
+   ],
+   "needs": [
+    3,
+    10,
+    11,
+    22
+   ],
+   "later": [
+    8
+   ],
+   "status": "live",
+   "alerts": [
+    "crowd",
+    "unattended_baggage"
+   ]
+  },
+  {
+   "id": 3,
+   "name": "Office and Indoor",
+   "place": "office",
+   "subs": [
+    "Corporate Office",
+    "Small Office",
+    "Home Office Setup",
+    "IT Parks",
+    "Government Office",
+    "Co-working",
+    "Call Centre",
+    "Data Centre",
+    "Bank Branch",
+    "Reception",
+    "Accountant and Lawyer Office",
+    "Travel Agency",
+    "Insurance Office",
+    "Real Estate Office",
+    "Cyber Cafe and Print Shop",
+    "Photo Studio"
+   ],
+   "needs": [
+    3,
+    5,
+    22,
+    4
+   ],
+   "later": [
+    21
+   ],
+   "status": "beta",
+   "alerts": [
+    "loitering",
+    "intrusion"
+   ]
+  },
+  {
+   "id": 4,
+   "name": "Lifestyle and Shopping",
+   "place": "shop",
+   "subs": [
+    "Small Shops",
+    "Kirana and General Stores",
+    "Clothes Shops",
+    "Shoe Shops",
+    "Jewellery Shops",
+    "Medical Stores",
+    "Mobile Shops",
+    "Electronics Shops",
+    "Furniture Shops",
+    "Hardware Shops",
+    "Stationery and Book Shops",
+    "Sweet Shops",
+    "Fruit and Vegetable Shops",
+    "Tea Stalls",
+    "Street Stalls",
+    "Pan and Cigarette Shops",
+    "Optical Shops",
+    "Toy and Gift Shops",
+    "Cosmetics Shops",
+    "Laundry and Dry Cleaners",
+    "Showrooms",
+    "Supermarkets",
+    "Small Malls",
+    "Malls",
+    "Salons and Spas",
+    "Gyms",
+    "Restaurants and Cafes",
+    "Bakeries",
+    "Hotels",
+    "Garages and Workshops",
+    "ATMs"
+   ],
+   "needs": [
+    3,
+    5,
+    10,
+    1
+   ],
+   "later": [
+    21,
+    13
+   ],
+   "status": "live",
+   "alerts": [
+    "loitering",
+    "crowd"
+   ]
+  },
+  {
+   "id": 5,
+   "name": "Transport and Travel Hubs",
+   "place": "transport",
+   "subs": [
+    "Bus Stands",
+    "Bus Stops",
+    "Bus Depots",
+    "Railway and Metro Stations",
+    "Airports",
+    "Auto and Taxi Stands",
+    "Parking Lots",
+    "Bike and Cycle Parking",
+    "Petrol Pumps",
+    "EV Charging",
+    "Ports",
+    "Truck Terminals",
+    "Truck Parking",
+    "Car Showrooms",
+    "Car Washes",
+    "Courier and Cargo Offices"
+   ],
+   "needs": [
+    9,
+    10,
+    11,
+    16
+   ],
+   "later": [
+    2
+   ],
+   "status": "live",
+   "alerts": [
+    "crowd",
+    "unattended_baggage",
+    "camera_offline"
+   ]
+  },
+  {
+   "id": 6,
+   "name": "Roads and Streets",
+   "place": "road",
+   "subs": [
+    "National Highways",
+    "City Roads",
+    "Small Lanes",
+    "Colony Gates",
+    "Village Roads",
+    "Market Streets",
+    "Crossroads",
+    "Toll Plazas",
+    "Traffic Signals",
+    "Bridges and Tunnels",
+    "Flyovers",
+    "Dead-end Lanes"
+   ],
+   "needs": [
+    9,
+    2,
+    3
+   ],
+   "later": [
+    6
+   ],
+   "status": "off",
+   "alerts": []
+  },
+  {
+   "id": 7,
+   "name": "Industrial Factories and Mines",
+   "place": "factory",
+   "subs": [
+    "Factories",
+    "Small Workshops",
+    "Tailoring Units",
+    "Printing Presses",
+    "Warehouses",
+    "Cold Storage",
+    "Rice and Flour Mills",
+    "Saw Mills",
+    "Brick Kilns",
+    "Packaging Units",
+    "Scrap Yards",
+    "Mines",
+    "Quarries",
+    "Construction Sites",
+    "Power Plants",
+    "Solar and Wind Farms",
+    "Oil and Gas Sites",
+    "Water Treatment Plants"
+   ],
+   "needs": [
+    4,
+    6,
+    7,
+    9
+   ],
+   "later": [],
+   "status": "off",
+   "alerts": [
+    "intrusion",
+    "person_down"
+   ]
+  },
+  {
+   "id": 8,
+   "name": "Police Jail Security",
+   "place": "security",
+   "subs": [
+    "Police Stations",
+    "Police Posts",
+    "Check Posts",
+    "Security Gates",
+    "Guard Rooms",
+    "Jails",
+    "Courts",
+    "Control Rooms",
+    "Government Buildings",
+    "Fire Stations"
+   ],
+   "needs": [
+    1,
+    4,
+    8
+   ],
+   "later": [],
+   "status": "off",
+   "alerts": [
+    "intrusion"
+   ]
+  },
+  {
+   "id": 9,
+   "name": "Religious Places",
+   "place": "worship",
+   "subs": [
+    "Masjid",
+    "Mandir",
+    "Church",
+    "Gurudwara",
+    "Dargah",
+    "Monastery",
+    "Ashrams",
+    "Prayer Halls",
+    "Temple Courtyards",
+    "Community Kitchens",
+    "Shoe Stands",
+    "Pilgrim Rest Houses",
+    "Donation Counters"
+   ],
+   "needs": [
+    3,
+    10,
+    11,
+    18
+   ],
+   "later": [],
+   "status": "beta",
+   "alerts": [
+    "crowd",
+    "unattended_baggage"
+   ]
+  },
+  {
+   "id": 10,
+   "name": "Health and Medical",
+   "place": "health",
+   "subs": [
+    "Hospitals",
+    "Clinics",
+    "Dental Clinics",
+    "Eye Clinics",
+    "Nursing Homes",
+    "Maternity Homes",
+    "Physiotherapy Centres",
+    "Pharmacies",
+    "Diagnostic Labs",
+    "ICU and Wards",
+    "Blood Banks",
+    "Veterinary Clinics",
+    "Medicine Warehouses"
+   ],
+   "needs": [
+    3,
+    6,
+    4
+   ],
+   "later": [],
+   "status": "beta",
+   "alerts": [
+    "person_down",
+    "intrusion"
+   ]
+  },
+  {
+   "id": 11,
+   "name": "Agriculture and Farms",
+   "place": "farm",
+   "subs": [
+    "Farms",
+    "Orchards",
+    "Poultry Farms",
+    "Dairy Farms",
+    "Cattle Sheds",
+    "Fish Farms",
+    "Greenhouses",
+    "Pump Houses",
+    "Farm Gates",
+    "Tractor Sheds",
+    "Seed and Fertiliser Shops",
+    "Mandi and Markets",
+    "Grain Storage",
+    "Cold Rooms"
+   ],
+   "needs": [
+    9,
+    4,
+    14
+   ],
+   "later": [
+    7
+   ],
+   "status": "beta",
+   "alerts": [
+    "intrusion"
+   ]
+  },
+  {
+   "id": 12,
+   "name": "Outdoor and Public Places",
+   "place": "outdoor",
+   "subs": [
+    "Parks",
+    "Gardens",
+    "Playgrounds",
+    "Sports Grounds",
+    "Stadiums",
+    "Beaches",
+    "Wedding Halls",
+    "Community Halls",
+    "Zoos",
+    "Cinemas",
+    "Event Grounds",
+    "Fairs and Melas",
+    "Markets and Haats",
+    "Tourist Spots",
+    "Public Toilets",
+    "Water Points",
+    "Open Plots"
+   ],
+   "needs": [
+    3,
+    10,
+    11
+   ],
+   "later": [
+    12
+   ],
+   "status": "live",
+   "alerts": [
+    "crowd",
+    "unattended_baggage"
+   ]
+  },
+  {
+   "id": 13,
+   "name": "Other - My Own Business",
+   "place": "business",
+   "subs": [
+    "Small Business",
+    "Home Business",
+    "Workshop",
+    "Storage Room",
+    "Cash Counter",
+    "Reception Desk",
+    "Studio",
+    "Lockers and Safes",
+    "Delivery and Dispatch Area",
+    "Stock Room"
+   ],
+   "needs": [
+    3,
+    10,
+    16
+   ],
+   "later": [],
+   "status": "live",
+   "alerts": [
+    "crowd",
+    "camera_offline"
+   ]
+  }
+ ]
+}

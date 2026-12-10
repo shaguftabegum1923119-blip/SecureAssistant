@@ -145,7 +145,7 @@ const fakeAuth = {
   async verifyIdToken(token) {
     const m = /^tok-([A-Za-z0-9_-]+)(?:\|(\+\d{8,15}))?$/.exec(String(token || ''));
     if (!m) { const e = new Error('bad token'); e.code = 'auth/argument-error'; throw e; }
-    return { uid: m[1], email: `${m[1]}@example.test`, phone_number: m[2] };
+    return { uid: m[1], email: `${m[1]}@example.test`, email_verified: !m[1].endsWith('_nv'), phone_number: m[2] };
   },
   async createUser(u) { authCalls.push(['createUser']); return { uid: 'new' + Math.random().toString(36).slice(2, 8), ...u }; },
   async deleteUser(uid) { authCalls.push(['deleteUser', uid]); },
@@ -198,12 +198,12 @@ function createApp() {
   app.routes = () => stack.filter(s => s.method).map(s => ({ method: s.method, path: s.path }));
 
   // Runs one request through the middleware and routes. Returns { status, body, headers }.
-  app.request = (method, url, { headers = {}, body, file, ip } = {}) => new Promise((resolve, reject) => {
+  app.request = (method, url, { headers = {}, body, file, files, ip } = {}) => new Promise((resolve, reject) => {
     const [pathname, qs = ''] = url.split('?');
     const req = {
       method, url, originalUrl: url, path: pathname, query: Object.fromEntries(new URLSearchParams(qs)),
       headers: { 'cf-connecting-ip': ip || `10.0.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`, ...headers },
-      body: body === undefined ? {} : body, file, params: {}, ip: ip || '127.0.0.1'
+      body: body === undefined ? {} : body, file, files, params: {}, ip: ip || '127.0.0.1'
     };
     req.get = h => req.headers[String(h).toLowerCase()];
     let done = false;

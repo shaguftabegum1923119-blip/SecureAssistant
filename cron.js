@@ -8,6 +8,23 @@ module.exports = function register(app, core) {
     sendPush, storagePackState, wrap
   } = core;
   const GRACE_MS = 8 * DAY_MS;
+  const { CATEGORIES } = require('./staticData');
+
+  // The daily report talks about the customer's own kind of place (first chosen category).
+  const REPORT_WORDS = {
+    home: { who: 'visitors', where: 'home' }, learn: { who: 'people', where: 'school or college' },
+    office: { who: 'people', where: 'office' }, shop: { who: 'customers', where: 'shop' },
+    transport: { who: 'travellers', where: 'station or stand' }, road: { who: 'people', where: 'road' },
+    factory: { who: 'people', where: 'factory' }, security: { who: 'people', where: 'guarded place' },
+    worship: { who: 'devotees', where: 'place of worship' }, health: { who: 'visitors', where: 'clinic or hospital' },
+    farm: { who: 'people', where: 'farm' }, outdoor: { who: 'people', where: 'public place' },
+    business: { who: 'customers', where: 'business' }
+  };
+  function reportWords(u) {
+    const id = Array.isArray(u && u.selectedCategories) ? u.selectedCategories[0] : null;
+    const cat = CATEGORIES.find(c => c.id === id);
+    return (cat && REPORT_WORDS[cat.place]) || { who: 'people', where: '' };
+  }
 
   function settleStoragePacks(u, now) {
     const packs = Array.isArray(u.storageExtraPacks) ? u.storageExtraPacks : [];
@@ -202,10 +219,10 @@ module.exports = function register(app, core) {
   }));
 
   // Removes expired short-lived records: the position notes of the Watch tools (watch_state, 2 days)
-  // and attendance check-ins (attendance, ATTENDANCE_KEEP_DAYS, default 90). Run once a day.
+  // attendance check-ins (attendance, ATTENDANCE_KEEP_DAYS, default 90) and Person Down pictures (alert_snapshots, 7 days). Run once a day.
   app.post('/api/cron/watch-cleanup', requireCron, wrap(async (req, res) => {
     const result = {};
-    for (const col of ['watch_state', 'attendance']) {
+    for (const col of ['watch_state', 'attendance', 'alert_snapshots']) {
       let deleted = 0;
       for (let round = 0; round < 10; round++) {
         const snap = await db.collection(col).where('expiresAt', '<', new Date()).limit(300).get();
@@ -234,17 +251,18 @@ module.exports = function register(app, core) {
     res.json({ ok: true, pending: snap.size, completed: done, late });
   }));
 
-  function buildReportText(data) {
+  function buildReportText(data, u) {
+    const words = reportWords(u);
     const sum = o => Object.values(o).reduce((a, n) => a + n, 0);
     const people = sum(data.people.byDay), sale = sum(data.sales.byDay), alerts = sum(data.alertsByType);
     const peak = Object.entries(data.people.byHour).sort((a, b) => b[1] - a[1])[0];
     if (!data.footfallSamples && !data.billsCount && !alerts) return 'No data in the last 24 hours. Keep your camera and person counting on.';
     const parts = [];
-    if (people > 0) parts.push(`cameras counted ${people} people (sampled)`);
+    if (people > 0) parts.push(`cameras counted ${people} ${words.who} (sampled)`);
     if (peak && people > 0) parts.push(`busiest hour ${peak[0]}:00`);
     if (data.billsCount > 0) parts.push(`total sales ${Math.round(sale)}`);
     if (alerts > 0) parts.push(`${alerts} alerts`);
-    return 'Last 24 hours: ' + parts.join(', ') + '. Have a nice day.';
+    return (words.where ? `Your ${words.where}, last 24 hours: ` : 'Last 24 hours: ') + parts.join(', ') + '. Have a nice day.';
   }
 
   app.post('/api/cron/daily-report', requireCron, wrap(async (req, res) => {
@@ -253,18 +271,25 @@ module.exports = function register(app, core) {
     const snap = await db.collection('users').where('isPro', '==', true).limit(1000).get();
     for (const doc of snap.docs) {
       const u = doc.data();
-      if (!planActive(u) || u.dailyReportEnabled === false) { skipped++; continue; }
+      const prefs = core.notifyOf(u);
+      if (!planActive(u) || !prefs.dailySummary) { skipped++; continue; }
+      // One summary a day, at the hour the customer chose (default 9 pm), in the customer's own time zone.
       const lp = localParts(now, u.timezone);
-      if (lp.hour !== 8 && lp.hour !== 20) { skipped++; continue; }
+      if (lp.hour !== prefs.summaryHour) { skipped++; continue; }
       const slot = `${lp.date}-${lp.hour}`;
       if (u.lastReportSlot === slot) { skipped++; continue; }
       try {
         const data = await buildContext(doc.id, u.timezone, 1);
-        const summary = buildReportText(data);
+        const summary = buildReportText(data, u);
         await db.collection('daily_reports').add({ uid: doc.id, slot, summary, data, created: now });
         await doc.ref.set({ lastReportSlot: slot }, { merge: true });
         const tokens = u.fcmTokens || [];
-        await sendPush(doc.id, tokens, { title: 'Secure Assistant report', body: summary });
+        const total = o => Object.values(o || {}).reduce((a, n) => a + n, 0);
+        const people = total(data.people && data.people.byDay), alertCount = total(data.alertsByType);
+        const none = !people && !alertCount;
+        const body = none ? core.pushWord(u.language, 'push_summary_none')
+          : core.pushWord(u.language, 'push_summary_body').replace('{people}', String(people)).replace('{alerts}', String(alertCount));
+        await sendPush(doc.id, tokens, { title: core.pushWord(u.language, 'push_summary_title'), body });
         sent++;
       } catch (e) { console.error('daily report failed for', doc.id, e.message); }
     }
