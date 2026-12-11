@@ -160,7 +160,65 @@ async function checkStorageAlerts(uid) {
 // Client address for rate limits. Render sits behind Cloudflare, which sets "cf-connecting-ip" itself
 // (a customer cannot fake it). The old "true-client-ip" header is NOT trusted because a client can send it.
 const clientIp = req => String(req.headers['cf-connecting-ip'] || req.ip || 'unknown');
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
+// ---------- UPLOADS (security review 10 Dec 2026, H1) ----------
+// Uploads are held in memory, so every route says what it takes: the largest file, how many files, the whole request
+// and the allowed types. A gate counts the bytes of the uploads in progress (all customers, and per customer) and
+// answers "busy" instead of letting a few big uploads run a small server out of memory.
+// application/octet-stream is accepted where a client may not know the type; the AI service checks the picture itself.
+const MB = 1024 * 1024;
+const UPLOAD_KINDS = {
+  image: { maxBytes: 10 * MB, maxFiles: 1, types: /^(image\/(jpeg|jpg|png|webp|gif|heic|heif)|application\/octet-stream)$/ },
+  faces: { maxBytes: 10 * MB, maxFiles: 3, types: /^(image\/(jpeg|jpg|png|webp|gif|heic|heif)|application\/octet-stream)$/ },
+  chat: { maxBytes: 10 * MB, maxFiles: 7, maxTotal: 26 * MB, types: /^(image\/(jpeg|png|webp|gif)|application\/pdf)$/ },
+  video: { maxBytes: 20 * MB, maxFiles: 1, types: /^(video\/[a-z0-9.+-]+|application\/octet-stream)$/ },
+  file: { maxBytes: 20 * MB, maxFiles: 1, types: null } // vault: any file, it is stored encrypted
+};
+const uploadBusy = { all: 0, users: new Map() };
+function uploadGate(maxTotal) {
+  return (req, res, next) => {
+    const len = parseInt(req.headers['content-length'], 10);
+    if (Number.isFinite(len) && len > maxTotal) return next(httpError(413, 'The upload is too large'));
+    const need = Number.isFinite(len) && len > 0 ? len : maxTotal; // no length given: count the largest allowed
+    const who = (req.user && req.user.uid) || clientIp(req);
+    const mine = uploadBusy.users.get(who) || 0;
+    // One customer's own uploads: 429 (no owner alert). All customers together: 503 (the owner is told, at most every 30 minutes).
+    if (mine + need > envInt('UPLOAD_MAX_USER_INFLIGHT_MB', 60) * MB) {
+      res.set('Retry-After', '5');
+      return next(httpError(429, 'Too many uploads at the same time. Please wait for the others to finish.'));
+    }
+    if (uploadBusy.all + need > envInt('UPLOAD_MAX_INFLIGHT_MB', 160) * MB) {
+      res.set('Retry-After', '5');
+      return next(httpError(503, 'The server is busy with other uploads. Please try again in a moment.'));
+    }
+    uploadBusy.all += need; uploadBusy.users.set(who, mine + need);
+    let freed = false;
+    const free = () => {
+      if (freed) return; freed = true;
+      uploadBusy.all = Math.max(0, uploadBusy.all - need);
+      const left = (uploadBusy.users.get(who) || 0) - need;
+      if (left > 0) uploadBusy.users.set(who, left); else uploadBusy.users.delete(who);
+    };
+    res.on('finish', free); res.on('close', free);
+    next();
+  };
+}
+const uploadFileFilter = kind => (req, file, cb) => {
+  const types = UPLOAD_KINDS[kind].types;
+  if (types && !types.test(String(file.mimetype || '').toLowerCase())) return cb(httpError(400, 'This file type is not allowed here'));
+  cb(null, true);
+};
+// uploadFor('image').single('face') or uploadFor('chat').array('media', 7): the gate first, then multer.
+function uploadFor(kind) {
+  const k = UPLOAD_KINDS[kind];
+  const m = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: k.maxBytes, files: k.maxFiles, fields: 30, fieldSize: 64 * 1024, parts: k.maxFiles + 30 },
+    fileFilter: uploadFileFilter(kind)
+  });
+  const maxTotal = k.maxTotal || k.maxBytes * k.maxFiles + MB; // + 1 MB for the text fields
+  return { single: name => [uploadGate(maxTotal), m.single(name)], array: (name, n) => [uploadGate(maxTotal), m.array(name, Math.min(n, k.maxFiles))] };
+}
+const upload = uploadFor('file');
 
 // Per-user rate limiter (use after auth)
 const userLimiter = (max, windowMs = 60 * 60 * 1000) => rateLimit({
@@ -560,8 +618,10 @@ async function eraseUserData(uid) {
       if (!/already|cancel|complet|expire/i.test(msg)) throw e;
     }
   }
+  // Security review 10 Dec 2026 (M6): a failed file delete stops the run, so the account stays 'pending' and the
+  // process-deletions job tries again (and tells the owner if a request gets close to the 7-day promise).
   for (const prefix of ['vault', 'faces', 'capsules', 'offline', 'reports']) {
-    await bucket.deleteFiles({ prefix: `${prefix}/${uid}/`, force: true }).catch(e => console.warn('bucket cleanup', prefix, e.message));
+    await bucket.deleteFiles({ prefix: `${prefix}/${uid}/`, force: true });
   }
   // People who log in to this account (app holders): their links end and their private chats go with the account.
   try {
@@ -578,10 +638,15 @@ async function eraseUserData(uid) {
     ['attendance', 'uid'], // attendance holds staff names; it must not wait for its 90-day expiry
     ['recording_warning_outbox', 'uid'],
     ['wahab_reviews', 'uid'], // answers the customer chose to send for review (stored encrypted)
+    ['extras', 'uid'], // bought live-minute packs (DELETION_COVERAGE G2)
     ['ai_ledger', 'uid'], ['ai_totals', 'uid']]; // the AI usage rows of the customer (numbers only, no text)
   // free_storage_claims is NOT deleted on purpose: it holds only a one-way code of the phone number and the date,
   // so the free 5 GB is not given again to a new account with the same number (privacy page says so).
   for (const [col, field] of targets) await deleteWhere(col, field, uid);
+  // Google Play purchases (M4): the record stays so one purchase is never granted twice, but the purchase token and
+  // the link to this account are removed.
+  const plays = await db.collection('play_purchases').where('uid', '==', uid).get();
+  for (const p of plays.docs) await p.ref.set({ uid: null, token: FV.delete(), tokenEnc: FV.delete(), erasedAt: Date.now() }, { merge: true });
   try { await authAdmin.deleteUser(uid); } catch (e) { if (e.code !== 'auth/user-not-found') throw e; }
   // BACKEND_TODO I1: proof that the 7-day promise was kept. Account id and dates only, no personal data.
   await db.collection('deletion_log').doc(uid).set({ uid, requestedAt: u.deleteRequestedAt || null, doneAt: Date.now() }, { merge: true });
@@ -655,5 +720,6 @@ module.exports = {
   NOTIFY_TYPES, EMERGENCY_TYPES, alertCode, notifyOf, pushDecision, pushWord, pushWords,
   encryptBuffer, encryptText, envInt, eraseUserData, express, fetch, fs, getPrice, HOLDER_PERMS, HOLDER_ROUTES, holderCan, holderLinkOf, MAX_APP_HOLDERS, planTotal, PRICE_NEVER_DROPS, getTime, helmet, httpError, localParts, hour12Text, clock12, stamp12,
   missing, multer, notifyOwner, num, ownerNoticeTimes, path, planActive, publicCamera, rateLimit, razorpay, recentDocs,
-  requirePro, safeCompare, sanitizeFilename, storagePackState, takeDaily, upload, userLimiter, vaultKey, wrap
+  requirePro, safeCompare, sanitizeFilename, storagePackState, takeDaily, upload, uploadFor, uploadGate, uploadFileFilter, uploadBusy, UPLOAD_KINDS,
+  userLimiter, vaultKey, wrap
 };

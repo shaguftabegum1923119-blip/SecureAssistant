@@ -222,17 +222,24 @@ module.exports = function register(app, core) {
   // attendance check-ins (attendance, ATTENDANCE_KEEP_DAYS, default 90) and Person Down pictures (alert_snapshots, 7 days). Run once a day.
   app.post('/api/cron/watch-cleanup', requireCron, wrap(async (req, res) => {
     const result = {};
-    for (const col of ['watch_state', 'attendance', 'alert_snapshots']) {
+    // Security review 10 Dec 2026 (M5): face_events (last sightings, 30 days) and wahab_reviews (30 days) are removed
+    // here too. Reviews saved before 11 Dec have a number in expiresAt, so they get a second pass with a number.
+    // DELETION_COVERAGE G11: used-up pairing codes (2 minutes) and ended share links (24 hours) store a number in expireAt.
+    const date = () => new Date(), ms = () => Date.now();
+    const passes = [['watch_state', 'expiresAt', date], ['attendance', 'expiresAt', date], ['alert_snapshots', 'expiresAt', date],
+      ['face_events', 'expiresAt', date], ['wahab_reviews', 'expiresAt', date], ['wahab_reviews', 'expiresAt', ms],
+      ['secure_codes', 'expireAt', ms], ['share_links', 'expireAt', ms]];
+    for (const [col, field, until] of passes) {
       let deleted = 0;
       for (let round = 0; round < 10; round++) {
-        const snap = await db.collection(col).where('expiresAt', '<', new Date()).limit(300).get();
+        const snap = await db.collection(col).where(field, '<', until()).limit(300).get();
         if (snap.empty) break;
         const batch = db.batch();
         snap.docs.forEach(d => batch.delete(d.ref));
         await batch.commit();
         deleted += snap.size;
       }
-      result[col] = deleted;
+      result[col] = (result[col] || 0) + deleted;
     }
     res.json({ ok: true, deleted: result });
   }));

@@ -216,9 +216,11 @@ function createApp() {
       send(b) { finish(this.statusCode, b); return this; },
       end(b) { finish(this.statusCode, b); return this; },
       redirect(a, b) { finish(typeof a === 'number' ? a : 302, { redirect: b || a }); },
-      write() { return true; }, on() { return this; }, once() { return this; }, emit() { return true; }
+      write() { return true; }, once() { return this; }, emit() { return true; },
+      // 'finish' listeners run when the answer is sent (the upload gate frees its bytes there).
+      _on: [], on(ev, fn) { if (ev === 'finish') this._on.push(fn); return this; }
     };
-    function finish(status, b) { if (!done) { done = true; resolve({ status, body: b, headers: res.headers }); } }
+    function finish(status, b) { if (!done) { done = true; for (const fn of res._on) fn(); resolve({ status, body: b, headers: res.headers }); } }
     let i = 0, j = 0, layer = null;
     function next(err) {
       if (done) return;
@@ -276,7 +278,9 @@ function rateLimit(opts = {}) {
 }
 
 class MulterError extends Error {}
-function multer() { return { single: () => (req, res, next) => next(), array: () => (req, res, next) => next() }; }
+// Records the options of every multer instance, so tests can check the upload limits.
+const multerOpts = [];
+function multer(opts) { multerOpts.push(opts || {}); return { single: () => (req, res, next) => next(), array: () => (req, res, next) => next() }; }
 multer.memoryStorage = () => ({});
 multer.MulterError = MulterError;
 
@@ -352,4 +356,4 @@ function reset() {
   pushes.length = 0; razorpayCalls.length = 0; authCalls.length = 0; fakeAuth.failUpdate = null; pushPlan.responses = null;
 }
 
-module.exports = { pushPlan, install, reset, store, db, files, pushes, razorpayCalls, authCalls, fakeAuth, FieldValue, TEST_ENV };
+module.exports = { pushPlan, install, reset, store, db, files, pushes, razorpayCalls, authCalls, fakeAuth, FieldValue, TEST_ENV, multerOpts };

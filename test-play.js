@@ -208,6 +208,60 @@ test('daily job: a Play plan near its end is re-checked (renewed -> extended, ex
   assert.equal((await user('B')).isPro, false);
 });
 
+test('M4: the purchase token is stored encrypted (plan) or not at all (pack); an old plain token still works and is replaced', async () => {
+  google.subs[TOKEN_A] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_1_monthly', Date.now() + DAY);
+  google.products[TOKEN_B] = { purchaseState: 0, acknowledgementState: 0, consumptionState: 0 };
+  assert.equal((await verify('A', 'cameras_1_monthly', TOKEN_A)).status, 200);
+  assert.equal((await verify('A', 'storage_10gb_30d', TOKEN_B)).status, 200);
+  const all = JSON.stringify([...fakes.store.col('play_purchases').values()]);
+  assert.ok(!all.includes(TOKEN_A) && !all.includes(TOKEN_B), 'no plain token is stored');
+  const recs = [...fakes.store.col('play_purchases').values()];
+  assert.ok(recs.find(r => r.kind === 'plan').tokenEnc, 'the plan token is kept encrypted for the daily check');
+  assert.equal(recs.find(r => r.kind === 'pack').tokenEnc, undefined);
+  // A record written before this change (plain token): the daily job still reads it and then stores it encrypted.
+  const key = [...fakes.store.col('play_purchases').keys()].find(k => fakes.store.col('play_purchases').get(k).kind === 'plan');
+  await db.collection('play_purchases').doc(key).set({ uid: 'A', productId: 'cameras_1_monthly', kind: 'plan', token: TOKEN_A });
+  google.subs[TOKEN_A] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_1_monthly', Date.now() + 31 * DAY);
+  const r = await call('POST', '/api/cron/storage-cleanup', { headers: { 'x-cron-secret': fakes.TEST_ENV.CRON_SECRET } });
+  assert.equal(r.body.playCheck.renewed, 1);
+  const after = (await db.collection('play_purchases').doc(key).get()).data();
+  assert.equal(after.token, undefined);
+  assert.ok(after.tokenEnc);
+});
+
+test('M4: account deletion removes the token and the account link; a pack is still never granted twice', async () => {
+  google.subs[TOKEN_A] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_1_monthly', Date.now() + 30 * DAY);
+  google.products[TOKEN_B] = { purchaseState: 0, acknowledgementState: 0, consumptionState: 0 };
+  await verify('A', 'cameras_1_monthly', TOKEN_A);
+  await verify('A', 'storage_10gb_30d', TOKEN_B);
+  await require('./core').eraseUserData('A');
+  const recs = [...fakes.store.col('play_purchases').values()];
+  assert.equal(recs.length, 2, 'the records stay (one purchase, one grant)');
+  for (const r of recs) { assert.equal(r.uid, null); assert.equal(r.token, undefined); assert.equal(r.tokenEnc, undefined); assert.ok(r.erasedAt); }
+  // The same Google account restores the plan on a new account; the pack is not given again.
+  assert.equal((await verify('B', 'cameras_1_monthly', TOKEN_A)).status, 200);
+  assert.equal((await user('B')).isPro, true);
+  const p = await verify('B', 'storage_10gb_30d', TOKEN_B);
+  assert.equal(p.body.already, true);
+});
+
+test('reliability: a Google call that hangs stops after the time limit (no purchase check or daily job waits for ever)', async () => {
+  const hang = (url, opts) => new Promise((resolve, reject) => opts.signal.addEventListener('abort', () => { const e = new Error('aborted'); e.name = 'AbortError'; reject(e); }));
+  const api = play.createPlayApi({ fetchFn: hang, env: { PLAY_SERVICE_ACCOUNT_BASE64: process.env.PLAY_SERVICE_ACCOUNT_BASE64 }, timeoutMs: 50 });
+  const t0 = Date.now();
+  await assert.rejects(api.getSubscription(TOKEN_A), e => e.playStatus === 504 && e.code === 'GOOGLE_TIMEOUT');
+  assert.ok(Date.now() - t0 < 2000);
+  // Through the route: the customer gets the friendly 502 text, nothing is given.
+  google.subs[TOKEN_A] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_1_monthly', Date.now() + 30 * DAY);
+  const failing = async () => { const e = new Error('network down'); e.name = 'TypeError'; throw e; };
+  const saved = globalThis.fetch; globalThis.fetch = failing;
+  try {
+    const r = await verify('A', 'cameras_1_monthly', TOKEN_A);
+    assert.equal(r.status, 502);
+    assert.equal((await user('A')).isPro, undefined);
+  } finally { globalThis.fetch = saved; }
+});
+
 test('pure rules: product ids, decisions and the signed login', () => {
   assert.deepEqual(play.parseProduct('cameras_7_yearly'), { kind: 'plan', id: 'cameras_7_yearly', count: 7, billingType: 'yearly' });
   assert.deepEqual(play.parseProduct('storage_500gb_30d'), { kind: 'pack', id: 'storage_500gb_30d', gb: 500 });

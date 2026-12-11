@@ -10,7 +10,7 @@ module.exports = function register(app, core) {
   const {
     AI_TOOLS, BETA_TOOL_NAMES, CATEGORIES, COMING_SOON_NAMES, LIVE_TOOL_NAMES,
     addDaily, aiGuard, aiLedger, aiRouter, aiRules, chatCrypto, auth, buildContext, db, deleteWhere, envInt, fetch, getPrice, getTime,
-    globalAiSpentToday, httpError, mockOwnerAlert, ownCategoriesOf, peekDaily, placeOf, rateLimit, recordAiCost, requirePro, stamp12, upload, wrap
+    globalAiSpentToday, httpError, mockOwnerAlert, ownCategoriesOf, peekDaily, placeOf, rateLimit, recordAiCost, requirePro, stamp12, uploadFor, wrap
   } = core;
   const { estimateCostUsd, cfg: PRICING } = require('./aiPricing');
   const PRE = { sonnetInputChars: PRICING.router.sonnetInputChars };
@@ -430,8 +430,8 @@ module.exports = function register(app, core) {
   }
 
   // 'media' can be repeated: up to 6 pictures (a 7th is accepted only so that it is refused with a clear message).
-  app.post('/api/wahab/chat', auth, requirePro, wahabLimiter, upload.array('media', MEDIA.maxPics + 1), wrap(wahabHandler));
-  app.post('/api/chat', auth, requirePro, wahabLimiter, upload.array('media', MEDIA.maxPics + 1), wrap(wahabHandler)); // old route name
+  app.post('/api/wahab/chat', auth, requirePro, wahabLimiter, uploadFor('chat').array('media', MEDIA.maxPics + 1), wrap(wahabHandler));
+  app.post('/api/chat', auth, requirePro, wahabLimiter, uploadFor('chat').array('media', MEDIA.maxPics + 1), wrap(wahabHandler)); // old route name
 
   // ---------- Answer feedback and "send this answer for review" ----------
   const feedbackLimiter = rateLimit({
@@ -473,7 +473,7 @@ module.exports = function register(app, core) {
     const uid = req.user.uid, now = Date.now();
     await db.collection('wahab_reviews').doc(`${uid}_${messageId}`).set({
       uid, messageId, answer: chatCrypto.seal(answer, uid), question: question ? chatCrypto.seal(question, uid) : '',
-      consentAt: now, createdAt: now, expiresAt: now + REVIEW_KEEP_DAYS * 24 * 60 * 60 * 1000, status: 'new'
+      consentAt: now, createdAt: now, expiresAt: new Date(now + REVIEW_KEEP_DAYS * 24 * 60 * 60 * 1000), status: 'new' // a Date, so a TTL policy and watch-cleanup can use it
     });
     res.json({ success: true });
   }));

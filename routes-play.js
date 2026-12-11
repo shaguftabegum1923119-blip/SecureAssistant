@@ -6,7 +6,7 @@
 // Play product naming: subscription id "cameras_<count>" with base plan ids "monthly" and "yearly" (example: cameras_3:monthly).
 module.exports = function register(app, core) {
   const {
-    DAY_MS, STORAGE_PACK_DAYS, auth, createAlert, db, freeBytesOf, httpError, notifyOwner, safeCompare,
+    DAY_MS, FV, STORAGE_PACK_DAYS, auth, createAlert, db, decryptBuffer, encryptText, freeBytesOf, httpError, notifyOwner, safeCompare,
     storagePackState, userLimiter, wrap
   } = core;
   const { log } = require('./log');
@@ -25,6 +25,14 @@ module.exports = function register(app, core) {
   // - Subscription states: active / grace / canceled-but-paid -> plan on until Google's expiry;
   //   pending -> 409 (nothing given, the app does not complete it); on hold / paused / expired -> plan off.
   // ---------------------------------------------------------------------------------------------
+  // Security review 10 Dec 2026 (M4): a subscription token is needed for the daily renewal check, so it is stored
+  // encrypted (tokenEnc); a storage pack token is not needed after the grant and is not stored. Old records may still
+  // have a plain "token"; it is read once and replaced by tokenEnc on the next write.
+  const openToken = rec => {
+    if (rec.tokenEnc && rec.uid) { try { return decryptBuffer(Buffer.from(rec.tokenEnc, 'base64'), rec.uid).toString('utf8'); } catch (e) { return null; } }
+    return rec.token || null;
+  };
+
   async function applyPlanDecision(uid, prod, d, rec) {
     const userRef = db.collection('users').doc(uid);
     return db.runTransaction(async t => {
@@ -41,7 +49,7 @@ module.exports = function register(app, core) {
         t.set(userRef, { isPro: false, planExpiry: Math.min(d.expiry || Date.now(), Date.now()), playAutoRenew: false, playLastCheckedAt: Date.now() }, { merge: true });
       }
       t.set(db.collection('play_purchases').doc(rec.key), {
-        uid, productId: prod.id, kind: 'plan', token: rec.token, state: d.action, expiry: d.expiry || null,
+        uid, productId: prod.id, kind: 'plan', tokenEnc: encryptText(rec.token, uid), token: FV.delete(), state: d.action, expiry: d.expiry || null,
         autoRenew: !!d.autoRenew, test: !!d.test, updated: Date.now(), ...(rec.isNew ? { created: Date.now() } : {})
       }, { merge: true });
       return Math.max(d.expiry || 0, u.billingSource === 'play' ? 0 : (u.planExpiry || 0));
@@ -74,7 +82,7 @@ module.exports = function register(app, core) {
       packs.push({ gb: prod.gb, orderId: 'play:' + rec.key.slice(0, 16), boughtAt: now, expiresAt, remindedAt: null });
       const st = storagePackState(packs, now, freeBytesOf(u));
       t.set(userRef, { storageExtraPacks: st.active, storageLimit: st.limitBytes, storageNextExpiry: st.nextExpiry }, { merge: true });
-      t.set(recRef, { uid, productId: prod.id, kind: 'pack', token, granted: true, grantedAt: now, test: !!d.test, updated: now, ...(rec.isNew ? { created: now } : {}) }, { merge: true });
+      t.set(recRef, { uid, productId: prod.id, kind: 'pack', token: FV.delete(), granted: true, grantedAt: now, test: !!d.test, updated: now, ...(rec.isNew ? { created: now } : {}) }, { merge: true });
       return { already: false, expiresAt };
     });
     if (d.needsAck) await playApi.acknowledgeProduct(prod.id, token).catch(e => log('warn', 'play_ack_failed', { code: e.code }));
@@ -94,7 +102,9 @@ module.exports = function register(app, core) {
 
     const key = play.tokenKey(b.purchaseToken);
     const existing = (await db.collection('play_purchases').doc(key).get()).data();
-    if (existing && existing.uid !== uid) throw httpError(409, 'This purchase belongs to another account.');
+    // uid null: the account that bought it was deleted; the same Google account may restore the plan on a new account
+    // (a storage pack is still granted only once).
+    if (existing && existing.uid && existing.uid !== uid) throw httpError(409, 'This purchase belongs to another account.');
     if (existing && existing.productId !== prod.id) throw httpError(409, 'This purchase is for a different plan.');
     const rec = { key, token: b.purchaseToken, isNew: !existing };
 
@@ -121,12 +131,13 @@ module.exports = function register(app, core) {
       if (!u.playPurchaseKey || !u.playProductId || (u.planExpiry || 0) > now + 2 * DAY_MS) continue;
       const rec = (await db.collection('play_purchases').doc(u.playPurchaseKey).get()).data();
       const prod = play.parseProduct(u.playProductId);
-      if (!rec || !rec.token || !prod || prod.kind !== 'plan') continue;
+      const token = rec && openToken(rec);
+      if (!token || !prod || prod.kind !== 'plan') continue;
       out.checked++;
       try {
-        const dec = play.subscriptionDecision(await playApi.getSubscription(rec.token), prod.id, now);
+        const dec = play.subscriptionDecision(await playApi.getSubscription(token), prod.id, now);
         if (dec.action === 'refuse') continue; // pending or unknown: try again tomorrow
-        await applyPlanDecision(d.id, prod, dec, { key: u.playPurchaseKey, token: rec.token, isNew: false });
+        await applyPlanDecision(d.id, prod, dec, { key: u.playPurchaseKey, token, isNew: false });
         if (dec.action === 'grant' && dec.expiry > (u.planExpiry || 0)) out.renewed++;
         if (dec.action === 'revoke') out.ended++;
       } catch (e) { out.failed++; log('warn', 'play_refresh_failed', { code: e.code || e.playStatus }); }

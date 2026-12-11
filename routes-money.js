@@ -3,7 +3,7 @@
 module.exports = function register(app, core) {
   const {
     DAY_MS, FV, Razorpay, STORAGE_PACK_DAYS, STORAGE_PLANS,
-    addUsage, assertStorage, auth, bucket, checkStorageAlerts, crypto, db, decryptBuffer, encryptBuffer, freeBytesOf,
+    addUsage, assertStorage, auth, bucket, checkStorageAlerts, crypto, db, decryptBuffer, encryptBuffer, envInt, freeBytesOf,
     getPrice, getTime, httpError, limitOf, num, percentOf, planActive, razorpay, safeCompare, sanitizeFilename, storagePackState, upload, userLimiter, wrap
   } = core;
   const WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET;
@@ -146,7 +146,7 @@ module.exports = function register(app, core) {
   }));
 
   // ---------- VAULT (encrypted files) ----------
-  app.post('/api/vault/lock', auth, upload.single('file'), wrap(async (req, res) => {
+  app.post('/api/vault/lock', auth, userLimiter(envInt('VAULT_MAX_PER_HOUR', 60)), upload.single('file'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_FILE');
     await assertStorage(req.user.uid, req.file.size);
     const dest = `vault/${req.user.uid}/${Date.now()}_${crypto.randomBytes(4).toString('hex')}.enc`;

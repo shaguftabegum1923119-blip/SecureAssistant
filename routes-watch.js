@@ -23,7 +23,7 @@
 const FormData = require('form-data');
 
 module.exports = function register(app, core) {
-  const { PYTHON_AI_URL, PYTHON_SECRET, auth, createAlert, db, envInt, fetch, httpError, requirePro, upload, wrap } = core;
+  const { PYTHON_AI_URL, PYTHON_SECRET, auth, createAlert, db, envInt, fetch, httpError, requirePro, uploadFor, wrap } = core;
 
   // Unattended baggage settings
   const BAG_ALONE_SECONDS = envInt('BAG_ALONE_SECONDS', 180);                 // bag with nobody near it for this long -> alert
@@ -141,7 +141,7 @@ module.exports = function register(app, core) {
   // Send one frame from a camera.
   // Form fields: frame (the picture), cameraId, optional tools (any of bag, loiter, down, separated by commas; default "bag,loiter"),
   // aloneSeconds (30 to 1800), loiterSeconds (30 to 3600), downSeconds (15 to 1800), zone ("x1,y1,x2,y2" for loitering and person down).
-  app.post('/api/watch/frame', auth, requirePro, upload.single('frame'), wrap(async (req, res) => {
+  app.post('/api/watch/frame', auth, requirePro, uploadFor('image').single('frame'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_FRAME');
     const cameraId = String(req.body.cameraId || '').trim();
     if (!CAMERA_RE.test(cameraId)) throw httpError(400, 'cameraId is required (letters, numbers, - and _ only)');

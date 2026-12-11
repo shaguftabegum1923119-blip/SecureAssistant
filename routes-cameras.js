@@ -5,7 +5,7 @@ module.exports = function register(app, core) {
     CAMERA_METHODS, DAY_MS, FV, PYTHON_AI_URL, PYTHON_SECRET, RtcRole, RtcTokenBuilder,
     addUsage, admin, assertStorage, auth, bucket, buildContext, cameraHealthStatus, createAlert, crypto, db,
     decryptBuffer, encryptBuffer, encryptText, envInt, fetch, getPrice, getTime, httpError, localParts, missing, notifyOwner,
-    holderCan, num, planActive, publicCamera, requirePro, sanitizeFilename, sendPush, takeDaily, upload, userLimiter, wrap,
+    holderCan, num, planActive, publicCamera, requirePro, sanitizeFilename, sendPush, takeDaily, uploadFor, userLimiter, wrap,
     NOTIFY_TYPES, EMERGENCY_TYPES, alertCode, notifyOf, pushWord, recentDocs
   } = core;
   const FormData = require('form-data');
@@ -155,7 +155,7 @@ module.exports = function register(app, core) {
   }));
 
   // ---------- VIDEO / OFFLINE REVIVE ----------
-  app.post('/api/video/upload-analyze', auth, requirePro, userLimiter(60), upload.single('video'), wrap(async (req, res) => {
+  app.post('/api/video/upload-analyze', auth, requirePro, userLimiter(60), uploadFor('video').single('video'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_VIDEO');
     await assertStorage(req.user.uid, req.file.size);
     const result = await callPythonAI(req.file.buffer, req.file.originalname, req.user.uid, req.body.categoryId);
@@ -168,7 +168,7 @@ module.exports = function register(app, core) {
     res.json({ success: true, incidentId: inc.id, detections: result.detections || [] });
   }));
 
-  app.post('/api/offline/upload', auth, requirePro, upload.single('clip'), wrap(async (req, res) => {
+  app.post('/api/offline/upload', auth, requirePro, uploadFor('video').single('clip'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_CLIP');
     await assertStorage(req.user.uid, req.file.size);
     const wt = getTime(req.body.timezone);
@@ -184,21 +184,11 @@ module.exports = function register(app, core) {
   }));
 
   // ---------- FACES ----------
-  app.post('/api/faces/add', auth, requirePro, userLimiter(60), upload.single('face'), wrap(async (req, res) => {
-    if (!req.file) throw httpError(400, 'NO_FACE');
-    if (req.body.consent !== 'true' && req.body.consent !== true) throw httpError(400, 'Consent of the person is required');
-    if (!req.body.name) throw httpError(400, 'name required');
-    await assertStorage(req.user.uid, req.file.size);
-    const wt = getTime(req.body.timezone);
-    const dest = `faces/${req.user.uid}/${wt.ts}_${crypto.randomBytes(4).toString('hex')}.enc`;
-    await bucket.file(dest).save(encryptBuffer(req.file.buffer, req.user.uid), { metadata: { contentType: 'application/octet-stream' } });
-    await addUsage(req.user.uid, req.file.size);
-    const ref = await db.collection('faces').add({
-      uid: req.user.uid, name: String(req.body.name).slice(0, 80), nameLower: String(req.body.name).trim().toLowerCase(), role: String(req.body.role || 'staff').slice(0, 40),
-      path: dest, size: req.file.size, consent: true, consentTimestamp: wt.utcExact, purpose: String(req.body.purpose || 'Staff attendance').slice(0, 120), created: wt.ts
-    });
-    res.json({ success: true, id: ref.id });
-  }));
+  // Old route (security review 10 Dec, M3): it saved a face PHOTO, which the privacy text says is not done. People are
+  // added with consent through POST /api/facematch/enroll (no photo kept). The app never called this route.
+  app.post('/api/faces/add', auth, (req, res) => {
+    res.status(410).json({ error: 'This old route is closed. Add people with POST /api/facematch/enroll.', code: 'GONE' });
+  });
 
   app.get('/api/faces/find-by-name', auth, requirePro, wrap(async (req, res) => {
     const name = String(req.query.name || '').trim().toLowerCase();
@@ -207,7 +197,7 @@ module.exports = function register(app, core) {
     res.json({ count: snap.size, faces: snap.docs.map(d => ({ id: d.id, name: d.data().name, role: d.data().role, created: d.data().created })) });
   }));
 
-  app.post('/api/faces/search', auth, requirePro, userLimiter(60), upload.single('face'), wrap(async (req, res) => {
+  app.post('/api/faces/search', auth, requirePro, userLimiter(60), uploadFor('image').single('face'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_FACE');
     const r = await callPythonAI(req.file.buffer, req.file.originalname, req.user.uid, 1);
     if (r.error) throw httpError(502, r.message);
@@ -218,15 +208,7 @@ module.exports = function register(app, core) {
     res.json({ found: true, confidence: conf, match: (r.detections || [])[0] || null, askConfirm: conf < 85, message: conf < 85 ? `Possible match (${conf}%) - please confirm` : `Match confirmed (${conf}%)` });
   }));
 
-  app.delete('/api/faces/:id', auth, wrap(async (req, res) => {
-    const ref = db.collection('faces').doc(req.params.id);
-    const snap = await ref.get();
-    if (!snap.exists || snap.data().uid !== req.user.uid) throw httpError(404, 'Not found');
-    await bucket.file(snap.data().path).delete().catch(() => {});
-    await ref.delete();
-    await addUsage(req.user.uid, -(snap.data().size || 0));
-    res.json({ success: true, message: 'Face data erased' });
-  }));
+  // DELETE /api/faces/:id (old name) now lives in routes-facematch.js and erases the same way as DELETE /api/facematch/:id.
 
   async function billsForDay(uid, date) {
     const start = new Date(date + 'T00:00:00Z').toISOString();
@@ -416,7 +398,7 @@ module.exports = function register(app, core) {
     res.json({ timezone: tz, generatedAt: new Date(now).toISOString(), days: out, cameras: cams });
   }));
 
-  app.post('/api/analytics/frame', auth, userLimiter(60), upload.single('frame'), wrap(async (req, res) => {
+  app.post('/api/analytics/frame', auth, userLimiter(60), uploadFor('image').single('frame'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_FRAME');
     if (req.file.size > 3 * 1024 * 1024) throw httpError(400, 'Frame must be under 3 MB');
     const uid = req.user.uid;

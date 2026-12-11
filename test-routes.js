@@ -1095,6 +1095,28 @@ test('own categories: a validated list is saved, the old single text and single 
   assert.equal((await call('POST', '/api/categories/select', { body: { categoryIds: [1] } })).status, 401);
 });
 
+test('categories: a removal is saved; the new choice replaces the old one and nothing is merged back', async () => {
+  await seedUser('RM', paid);
+  const sel = body => call('POST', '/api/categories/select', { headers: tok('RM'), body });
+  const read = async () => (await db.collection('users').doc('RM').get()).data();
+  assert.equal((await sel({ categoryIds: [1, 2, 13], subCategories: ['Villas', 'Schools'], customCategories: ['Tea Stall'], shopSize: 'big' })).status, 200);
+  // The phone sends what is left: one category, no sub-types, no own categories, the size cleared.
+  const r = await sel({ categoryIds: [1], subCategories: [], customCategory: '', customCategories: [], shopSize: '' });
+  assert.equal(r.status, 200);
+  const u = await read();
+  assert.deepEqual(u.selectedCategories, [1]);
+  assert.deepEqual(u.selectedSubCategories, []);
+  assert.deepEqual(u.customCategories, []);
+  assert.equal(u.customCategory, '');
+  assert.equal(u.shopSize, '');
+  // An old client that sends one categoryId also replaces the list (the old ids never come back).
+  await sel({ categoryId: 2 });
+  assert.deepEqual((await read()).selectedCategories, [2]);
+  // An empty list is refused (at least one category stays) and nothing changes.
+  assert.equal((await sel({ categoryIds: [] })).status, 400);
+  assert.deepEqual((await read()).selectedCategories, [2]);
+});
+
 // ---- Final prompt (10 Dec 2026): category catalog, people with consent, Person Down push, Wahab rules ----
 
 test('catalog: 13 categories, 8 or more sub-categories each, badges come from the tool list', () => {
@@ -2195,4 +2217,173 @@ test('Wahab: the prompt carries the photo-match accuracy note and calls camera-b
   assert.match(a.system, /Camera-based detection \(closed-hours, crowd, loitering, unattended bag, person lying down, camera sightings\) is Beta/);
   const core = require('./core');
   assert.ok(!core.BETA_TOOL_NAMES.some(n => /Face Matching/i.test(n)), 'Face Matching is not on the Beta list');
+});
+
+// ---------------- overnight 11 Dec: security fixes (docs/SECURITY_FIXES_11DEC.md) ----------------
+test('uploads (H1): every multer instance has a size, file count and field limit; no route accepts more than 20 MB a file', () => {
+  const core = require('./core');
+  assert.ok(fakes.multerOpts.length >= 5, 'one multer per kind of upload');
+  for (const o of fakes.multerOpts) {
+    assert.ok(o.limits && o.limits.fileSize > 0 && o.limits.fileSize <= 20 * 1024 * 1024, 'file size limit');
+    assert.ok(o.limits.files >= 1 && o.limits.files <= 7, 'file count limit');
+    assert.equal(o.limits.fields, 30);
+    assert.equal(o.limits.fieldSize, 64 * 1024);
+    assert.equal(typeof o.fileFilter, 'function');
+  }
+  assert.equal(core.UPLOAD_KINDS.image.maxBytes, 10 * 1024 * 1024);
+  assert.equal(core.UPLOAD_KINDS.chat.maxTotal, 26 * 1024 * 1024);
+});
+
+test('uploads (H1): the type filter refuses the wrong kind of file before it is used', () => {
+  const { uploadFileFilter } = require('./core');
+  const check = (kind, mimetype) => { let out; uploadFileFilter(kind)({}, { mimetype }, (err, ok) => { out = err ? err.status : ok; }); return out; };
+  assert.equal(check('image', 'image/jpeg'), true);
+  assert.equal(check('image', 'application/octet-stream'), true, 'a client that does not know the type still works');
+  assert.equal(check('image', 'text/html'), 400);
+  assert.equal(check('image', 'application/pdf'), 400);
+  assert.equal(check('chat', 'application/pdf'), true);
+  assert.equal(check('chat', 'image/png'), true);
+  assert.equal(check('chat', 'application/zip'), 400);
+  assert.equal(check('video', 'video/mp4'), true);
+  assert.equal(check('video', 'image/jpeg'), 400);
+  assert.equal(check('file', 'application/zip'), true, 'the vault takes any file (it is stored encrypted)');
+});
+
+test('uploads (H1): a request larger than the route allows is refused before it is read (413)', async () => {
+  await seedUser('A', paid);
+  const r = await call('POST', '/api/wahab/chat', { headers: { ...tok('A'), 'content-length': String(27 * 1024 * 1024) }, body: { message: 'hi' }, files: [img()] });
+  assert.equal(r.status, 413);
+  const f = await call('POST', '/api/facematch/identify', { headers: { ...tok('A'), 'content-length': String(12 * 1024 * 1024) }, file: img() });
+  assert.equal(f.status, 413);
+  assert.equal(require('./core').uploadBusy.all, 0, 'nothing is left counted');
+});
+
+test('uploads (H1): too many big uploads at once answer "wait" (429, one customer) or "busy" (503, all customers) and the bytes are freed when an answer is sent', async () => {
+  const { uploadGate, uploadBusy } = require('./core');
+  const MB = 1024 * 1024;
+  const gate = uploadGate(30 * MB);
+  const mk = (uid, len) => {
+    const handlers = [];
+    const res = { headers: {}, set(k, v) { this.headers[k] = v; }, on(ev, fn) { if (ev === 'finish') handlers.push(fn); } };
+    let result;
+    gate({ headers: { 'content-length': String(len) }, user: { uid } }, res, err => { result = err ? err.status : 'ok'; });
+    return { result, res, done: () => handlers.forEach(fn => fn()) };
+  };
+  const a1 = mk('U1', 25 * MB), a2 = mk('U1', 25 * MB), a3 = mk('U1', 25 * MB);
+  assert.equal(a1.result, 'ok'); assert.equal(a2.result, 'ok');
+  assert.equal(a3.result, 429, 'one customer cannot hold more than 60 MB of uploads at once');
+  assert.equal(a3.res.headers['Retry-After'], '5');
+  const others = ['U2', 'U3', 'U4', 'U5', 'U6'].map(u => mk(u, 25 * MB));
+  assert.deepEqual(others.map(o => o.result), ['ok', 'ok', 'ok', 'ok', 503], 'all customers together stop at 160 MB');
+  a1.done(); a1.done(); // a second event (finish + close) frees only once
+  const again = mk('U6', 25 * MB);
+  assert.equal(again.result, 'ok', 'freed bytes can be used again');
+  [a2, ...others, again].forEach(o => o.done());
+  assert.equal(uploadBusy.all, 0, 'everything is freed');
+  assert.equal(uploadBusy.users.size, 0);
+});
+
+test('uploads (H1): the vault has a per-customer hourly limit', async () => {
+  await seedUser('V');
+  let last;
+  for (let i = 0; i < 61; i++) last = await call('POST', '/api/vault/lock', { headers: tok('V'), file: { buffer: Buffer.from('1'), size: 1, originalname: 'a.txt', mimetype: 'text/plain' } });
+  assert.equal(last.status, 429);
+});
+
+test('faces (M3): the old photo route is closed (410); the old delete erases everything, like the new one', async () => {
+  await seedUser('A', { ...paid, storageUsed: 1000 });
+  const add = await call('POST', '/api/faces/add', { headers: tok('A'), body: { name: 'Ravi', consent: 'true' }, file: img() });
+  assert.equal(add.status, 410);
+  assert.equal((await db.collection('faces').where('uid', '==', 'A').get()).size, 0, 'nothing saved');
+  // A person saved by the old route: an encrypted photo in storage, check-ins and a last sighting.
+  await fakes.files.set('faces/A/old.enc', Buffer.from('photo'));
+  await db.collection('faces').doc('p1').set({ uid: 'A', name: 'Ravi', path: 'faces/A/old.enc', size: 400 });
+  await db.collection('attendance').doc('a1').set({ uid: 'A', personId: 'p1', name: 'Ravi', type: 'in' });
+  await db.collection('face_events').doc('A__p1').set({ uid: 'A', personId: 'p1', created: Date.now() });
+  const r = await call('DELETE', '/api/faces/p1', { headers: tok('A') });
+  assert.equal(r.status, 200);
+  assert.equal((await db.collection('faces').doc('p1').get()).exists, false);
+  assert.equal(fakes.files.has('faces/A/old.enc'), false, 'the photo is erased');
+  assert.equal((await db.collection('attendance').doc('a1').get()).exists, false, 'the check-ins are erased');
+  assert.equal((await db.collection('face_events').doc('A__p1').get()).exists, false, 'the last sighting is erased');
+  assert.equal((await db.collection('users').doc('A').get()).data().storageUsed, 600, 'the space is given back');
+});
+
+test('faces (M3/M6): if the photo cannot be erased, the person is kept so the customer can try again', async () => {
+  await seedUser('A', paid);
+  await db.collection('faces').doc('p2').set({ uid: 'A', name: 'Ravi', path: 'faces/A/p2.enc', size: 10 });
+  const { bucket } = require('./core');
+  const orig = bucket.file;
+  bucket.file = p => ({ ...orig(p), delete: async () => { throw new Error('storage down'); } });
+  try {
+    const r = await call('DELETE', '/api/facematch/p2', { headers: tok('A') });
+    assert.equal(r.status, 503);
+    assert.equal((await db.collection('faces').doc('p2').get()).exists, true);
+  } finally { bucket.file = orig; }
+});
+
+test('profile (M2): the first profile has the same limits as update-profile; bad values fall back, signup is not blocked', async () => {
+  const r = await call('POST', '/api/auth/init-profile', { headers: tok('NEW1'), body: {
+    name: 'x'.repeat(5000), photoUrl: 'javascript:alert(1)', address: 'y'.repeat(2000), language: '<script>', timezone: 'Mars/Base',
+    countryCode: '+91 India' + 'z'.repeat(100), lat: 999, lng: '12.5' } });
+  assert.equal(r.status, 200);
+  const u = (await db.collection('users').doc('NEW1').get()).data();
+  assert.equal(u.name.length, 100);
+  assert.equal(u.photoUrl, '');
+  assert.equal(u.address.length, 300);
+  assert.equal(u.language, 'en');
+  assert.equal(u.timezone, 'UTC');
+  assert.equal(u.countryCode, '+91');
+  assert.deepEqual(u.location, { lat: null, lng: 12.5 });
+  const ok = await call('POST', '/api/auth/init-profile', { headers: tok('NEW2'), body: { name: ' Asha ', photoUrl: 'https://img.test/a.png', language: 'hi', timezone: 'Asia/Kolkata', lat: 17.4, lng: 78.5 } });
+  assert.equal(ok.status, 200);
+  const v = (await db.collection('users').doc('NEW2').get()).data();
+  assert.deepEqual([v.name, v.photoUrl, v.language, v.timezone, v.location.lat], ['Asha', 'https://img.test/a.png', 'hi', 'Asia/Kolkata', 17.4]);
+});
+
+test('deletion (M6): if the files cannot be deleted, the account stays pending for the next run', async () => {
+  await seedUser('D', { deletionStatus: 'pending', deleteRequestedAt: Date.now() - 2 * DAY });
+  const { bucket, eraseUserData } = require('./core');
+  const orig = bucket.deleteFiles;
+  bucket.deleteFiles = async () => { throw new Error('storage down'); };
+  try {
+    await assert.rejects(eraseUserData('D'));
+    assert.equal((await db.collection('users').doc('D').get()).exists, true, 'still there, so the job tries again');
+  } finally { bucket.deleteFiles = orig; }
+  await eraseUserData('D');
+  assert.equal((await db.collection('users').doc('D').get()).exists, false);
+});
+
+test('retention (M5): the daily cleanup removes old last sightings and old reviews (also the ones saved with a number)', async () => {
+  const past = Date.now() - 1000, later = Date.now() + DAY;
+  await db.collection('face_events').doc('e_old').set({ uid: 'A', expiresAt: new Date(past) });
+  await db.collection('face_events').doc('e_new').set({ uid: 'A', expiresAt: new Date(later) });
+  await db.collection('wahab_reviews').doc('r_num').set({ uid: 'A', expiresAt: past });
+  await db.collection('wahab_reviews').doc('r_date').set({ uid: 'A', expiresAt: new Date(past) });
+  await db.collection('wahab_reviews').doc('r_new').set({ uid: 'A', expiresAt: new Date(later) });
+  const r = await call('POST', '/api/cron/watch-cleanup', { headers: { 'x-cron-secret': fakes.TEST_ENV.CRON_SECRET } });
+  assert.equal(r.status, 200);
+  const has = async (c, id) => (await db.collection(c).doc(id).get()).exists;
+  assert.deepEqual([await has('face_events', 'e_old'), await has('face_events', 'e_new')], [false, true]);
+  assert.deepEqual([await has('wahab_reviews', 'r_num'), await has('wahab_reviews', 'r_date'), await has('wahab_reviews', 'r_new')], [false, false, true]);
+  // A new review stores a Date.
+  await seedUser('A', paid);
+  const rv = await call('POST', '/api/wahab/review', { headers: tok('A'), body: { messageId: 'msg1234567', consent: true, question: 'q', answer: 'a' } });
+  assert.equal(rv.status, 200);
+  assert.ok((await db.collection('wahab_reviews').doc('A_msg1234567').get()).data().expiresAt instanceof Date);
+});
+
+test('deletion (G2, G11): bought live minutes go with the account; old pairing codes and ended share links are cleaned', async () => {
+  await seedUser('X');
+  await db.collection('extras').doc('ex1').set({ uid: 'X', minutes: 30, expiresAt: Date.now() + DAY });
+  await require('./core').eraseUserData('X');
+  assert.equal((await db.collection('extras').doc('ex1').get()).exists, false);
+  await db.collection('secure_codes').doc('OLD1').set({ uid: 'A', code: 'OLD1', expireAt: Date.now() - 1000 });
+  await db.collection('secure_codes').doc('NEW1').set({ uid: 'A', code: 'NEW1', expireAt: Date.now() + 60000 });
+  await db.collection('share_links').doc('s_old').set({ uid: 'A', hash: 'h', expireAt: Date.now() - 1000 });
+  await db.collection('share_links').doc('s_new').set({ uid: 'A', hash: 'h', expireAt: Date.now() + DAY });
+  const r = await call('POST', '/api/cron/watch-cleanup', { headers: { 'x-cron-secret': fakes.TEST_ENV.CRON_SECRET } });
+  assert.equal(r.status, 200);
+  const has = async (c, id) => (await db.collection(c).doc(id).get()).exists;
+  assert.deepEqual([await has('secure_codes', 'OLD1'), await has('secure_codes', 'NEW1'), await has('share_links', 's_old'), await has('share_links', 's_new')], [false, true, false, true]);
 });

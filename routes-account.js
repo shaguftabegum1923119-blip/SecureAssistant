@@ -32,12 +32,18 @@ module.exports = function register(app, core) {
   }));
 
   // ---------- AUTH / PROFILE ----------
+  // Security review 10 Dec 2026 (M2): the first profile gets the same limits as update-profile. A value that fails a
+  // check falls back to the default instead of blocking the signup.
+  const validTz = tz => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch (e) { return false; } };
+  const inRange = (v, max) => { const n = num(v); return n !== null && Math.abs(n) <= max ? n : null; };
   function buildUserDoc(uid, b, extra = {}) {
+    const photo = String(b.photoUrl || '').trim(), lang = String(b.language || ''), tz = String(b.timezone || '').slice(0, 64);
     return {
-      uid, email: b.email || '', phone: '', name: b.name || '', photoUrl: b.photoUrl || '', address: b.address || '',
-      countryCode: String(b.countryCode || '').split(' ')[0], countryIso: String(b.countryIso || '').toUpperCase().slice(0, 2),
-      language: b.language || 'en', timezone: b.timezone || 'UTC',
-      location: { lat: num(b.lat), lng: num(b.lng) },
+      uid, email: String(b.email || '').slice(0, 200), phone: '', name: String(b.name || '').trim().slice(0, 100),
+      photoUrl: /^https:\/\/[^\s"'<>]+$/.test(photo) && photo.length <= 500 ? photo : '', address: String(b.address || '').trim().slice(0, 300),
+      countryCode: String(b.countryCode || '').split(' ')[0].slice(0, 8), countryIso: String(b.countryIso || '').toUpperCase().slice(0, 2),
+      language: /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(lang) ? lang : 'en', timezone: tz && validTz(tz) ? tz : 'UTC',
+      location: { lat: inRange(b.lat, 90), lng: inRange(b.lng, 180) },
       // The free 5 GB comes only from claimFreeStorage (once per verified phone number), so a new account starts at 0.
       created: Date.now(), storageUsed: 0, storageLimit: 0, freeBytes: 0, ...extra
     };
@@ -112,7 +118,7 @@ module.exports = function register(app, core) {
       updates.termsVersion = v; updates.termsAcceptedAt = at.toISOString();
     }
     if (b.biometricLock !== undefined) updates.biometricLock = b.biometricLock === true || b.biometricLock === 'true';
-    if (b.countryCode !== undefined) updates.countryCode = String(b.countryCode).split(' ')[0];
+    if (b.countryCode !== undefined) updates.countryCode = String(b.countryCode).split(' ')[0].slice(0, 8);
     if (b.countryIso !== undefined) updates.countryIso = String(b.countryIso).toUpperCase().slice(0, 2);
     if (b.lat !== undefined || b.lng !== undefined) updates.location = { lat: num(b.lat), lng: num(b.lng) };
     if (!Object.keys(updates).length) throw httpError(400, 'No fields to update');

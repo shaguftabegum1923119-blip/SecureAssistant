@@ -12,7 +12,7 @@ const FormData = require('form-data');
 module.exports = function register(app, core) {
   const {
     DAY_MS, PYTHON_AI_URL, PYTHON_SECRET, auth, clock12, db, decryptBuffer, envInt, fetch, httpError, localParts,
-    recentDocs, requirePro, upload, userLimiter, wrap
+    recentDocs, requirePro, uploadFor, userLimiter, wrap
   } = core;
 
   const MATCH_MIN = parseFloat(process.env.FACE_MATCH_MIN) || 0.363;
@@ -100,7 +100,7 @@ module.exports = function register(app, core) {
   }
 
   // Check in or out with a selfie.
-  app.post('/api/attendance/checkin', auth, requirePro, userLimiter(envInt('ATTENDANCE_MAX_PER_HOUR', 200)), upload.single('face'), wrap(async (req, res) => {
+  app.post('/api/attendance/checkin', auth, requirePro, userLimiter(envInt('ATTENDANCE_MAX_PER_HOUR', 200)), uploadFor('image').single('face'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_FACE');
     const type = String(req.body.type || 'in').toLowerCase();
     if (type !== 'in' && type !== 'out') throw httpError(400, 'type must be "in" or "out"');

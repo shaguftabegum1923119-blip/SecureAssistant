@@ -52,8 +52,18 @@ function signedJwt(sa, nowMs) {
 
 function apiError(status, code) { const e = new Error('Google Play API ' + status); e.playStatus = status; e.code = code; return e; }
 
-// deps: { fetchFn(url, opts), env, now() }. Everything goes through fetchFn, so tests can mock Google.
-function createPlayApi({ fetchFn, env = process.env, now = () => Date.now() }) {
+// deps: { fetchFn(url, opts), env, now(), timeoutMs }. Everything goes through fetchFn, so tests can mock Google.
+// Reliability review 11 Dec 2026: every call to Google stops after timeoutMs (default 15 s, Render setting
+// PLAY_TIMEOUT_MS), so a slow Google never holds a purchase check or the daily re-check open.
+function createPlayApi({ fetchFn, env = process.env, now = () => Date.now(), timeoutMs }) {
+  const waitMs = timeoutMs || Number(env.PLAY_TIMEOUT_MS) || 15000;
+  const send = async (url, opts) => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), waitMs);
+    try { return await fetchFn(url, { ...opts, signal: ctl.signal }); }
+    catch (e) { throw apiError(504, e.name === 'AbortError' ? 'GOOGLE_TIMEOUT' : 'GOOGLE_UNREACHABLE'); }
+    finally { clearTimeout(timer); }
+  };
   let cached = null; // { token, exp }
   const pkg = () => env.PLAY_PACKAGE_NAME || 'secure.assistant';
 
@@ -61,7 +71,7 @@ function createPlayApi({ fetchFn, env = process.env, now = () => Date.now() }) {
     if (cached && cached.exp - 60000 > now()) return cached.token;
     const sa = loadServiceAccount(env);
     if (!sa) throw apiError(503, 'NOT_CONFIGURED');
-    const r = await fetchFn(TOKEN_URL, {
+    const r = await send(TOKEN_URL, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
       body: 'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') + '&assertion=' + signedJwt(sa, now())
@@ -73,7 +83,7 @@ function createPlayApi({ fetchFn, env = process.env, now = () => Date.now() }) {
     return cached.token;
   }
   async function call(method, url, body) {
-    const r = await fetchFn(url, {
+    const r = await send(url, {
       method,
       headers: { authorization: 'Bearer ' + await accessToken(), ...(body ? { 'content-type': 'application/json' } : {}) },
       ...(body ? { body: JSON.stringify(body) } : {})

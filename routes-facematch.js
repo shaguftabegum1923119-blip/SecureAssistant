@@ -6,8 +6,8 @@ const FormData = require('form-data');
 
 module.exports = function register(app, core) {
   const {
-    PYTHON_AI_URL, PYTHON_SECRET, auth, db, decryptBuffer, deleteWhere, encryptText, envInt, fetch, getTime,
-    httpError, recentDocs, requirePro, upload, userLimiter, wrap
+    PYTHON_AI_URL, PYTHON_SECRET, addUsage, auth, bucket, db, decryptBuffer, deleteWhere, encryptText, envInt, fetch, getTime,
+    httpError, recentDocs, requirePro, uploadFor, userLimiter, wrap
   } = core;
 
   const MATCH_MIN = parseFloat(process.env.FACE_MATCH_MIN) || 0.363;      // cosine score published for SFace as "same person"
@@ -152,7 +152,7 @@ module.exports = function register(app, core) {
   }
   api.sightFrame = sightFrame;
 
-  app.post('/api/facematch/enroll', auth, requirePro, userLimiter(30), upload.array('face', 3), wrap(async (req, res) => {
+  app.post('/api/facematch/enroll', auth, requirePro, userLimiter(30), uploadFor('faces').array('face', 3), wrap(async (req, res) => {
     const files = req.files || [];
     if (!files.length) throw httpError(400, 'NO_FACE');
     if (req.body.consent !== 'true' && req.body.consent !== true) throw httpError(400, 'Consent of the person is required');
@@ -187,7 +187,7 @@ module.exports = function register(app, core) {
   }));
 
   // Compare a photo with the people added by this customer.
-  app.post('/api/facematch/identify', auth, requirePro, userLimiter(60), upload.single('face'), wrap(async (req, res) => {
+  app.post('/api/facematch/identify', auth, requirePro, userLimiter(60), uploadFor('image').single('face'), wrap(async (req, res) => {
     if (!req.file) throw httpError(400, 'NO_FACE');
     const known = await loadKnown(req.user.uid);
     if (!known.length) throw httpError(400, 'No people added yet. Add a person with their consent first.');
@@ -206,16 +206,28 @@ module.exports = function register(app, core) {
     res.json({ count: people.length, people });
   }));
 
-  app.delete('/api/facematch/:id', auth, wrap(async (req, res) => {
+  // Erases one saved person completely. DELETE /api/faces/:id is the old name of the same action (M3: it used to keep
+  // the attendance records and the last sighting). A person added by the old faces/add route also had an encrypted
+  // photo in storage: it is deleted first, and if that fails nothing is removed, so the customer can try again.
+  const erasePerson = wrap(async (req, res) => {
     const ref = db.collection('faces').doc(req.params.id);
     const snap = await ref.get();
     if (!snap.exists || snap.data().uid !== req.user.uid) throw httpError(404, 'Not found');
+    const x = snap.data();
+    if (x.path) {
+      // B2 answers success for a file that is already gone, so any error here is real.
+      try { await bucket.file(x.path).delete(); }
+      catch (e) { throw httpError(503, 'The photo could not be erased right now. Please try again.'); }
+      if (x.size) await addUsage(req.user.uid, -x.size);
+    }
     await ref.delete();
     // The person's check-in records carry their name, so they go too, and so does the last camera sighting.
     await deleteWhere('attendance', 'personId', req.params.id);
     await db.collection('face_events').doc(eventId(req.user.uid, req.params.id)).delete().catch(() => {});
     res.json({ success: true, message: 'Face data erased' });
-  }));
+  });
+  app.delete('/api/facematch/:id', auth, erasePerson);
+  app.delete('/api/faces/:id', auth, erasePerson);
 
   // Where was this person last? Only people added with consent. A camera sighting exists only when a camera sent
   // frames with the faces tool on (POST /api/watch/frame, tools=faces); the staff check-in times are separate.
