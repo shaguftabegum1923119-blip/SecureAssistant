@@ -193,6 +193,62 @@ test('unknown token at Google: 400; Google down: 502; nothing changes', async ()
   assert.ok(!JSON.stringify(r.body).includes(TOKEN_A), 'the token is not echoed');
 });
 
+test('plan change: the new plan replaces the old one; the old token never counts again', async () => {
+  const exp = Date.now() + 30 * DAY;
+  google.subs[TOKEN_A] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_2_monthly', exp);
+  assert.equal((await verify('A', 'cameras_2_monthly', TOKEN_A)).status, 200);
+  assert.equal((await user('A')).cameraCount, 2);
+  google.subs[TOKEN_B] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_3_monthly', exp + DAY, { linkedPurchaseToken: TOKEN_A });
+  assert.equal((await verify('A', 'cameras_3_monthly', TOKEN_B)).status, 200);
+  let u = await user('A');
+  assert.equal(u.cameraCount, 3);
+  assert.equal(u.playProductId, 'cameras_3_monthly');
+  const old = (await db.collection('play_purchases').doc(play.tokenKey(TOKEN_A)).get()).data();
+  assert.equal(old.state, 'replaced');
+  assert.equal(old.replacedBy, play.tokenKey(TOKEN_B));
+  // The old token comes back later (restore): still active at Google, then ended. The account keeps 3 cameras.
+  let r = await verify('A', 'cameras_2_monthly', TOKEN_A);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.replaced, true);
+  google.subs[TOKEN_A] = sub('SUBSCRIPTION_STATE_EXPIRED', 'cameras_2_monthly', Date.now() - 1000);
+  r = await verify('A', 'cameras_2_monthly', TOKEN_A);
+  assert.equal(r.status, 200, 'an ended old plan does not turn the new plan off');
+  u = await user('A');
+  assert.equal(u.isPro, true);
+  assert.equal(u.cameraCount, 3);
+  assert.equal(u.playPurchaseKey, play.tokenKey(TOKEN_B));
+  assert.equal((await db.collection('play_purchases').doc(play.tokenKey(TOKEN_A)).get()).data().state, 'replaced');
+});
+
+test('plan change: an old token the server never saw is marked too; another account cannot use it', async () => {
+  const exp = Date.now() + 30 * DAY;
+  google.subs[TOKEN_B] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_3_yearly', exp, { linkedPurchaseToken: TOKEN_A });
+  assert.equal((await verify('A', 'cameras_3_yearly', TOKEN_B)).status, 200);
+  const mark = (await db.collection('play_purchases').doc(play.tokenKey(TOKEN_A)).get()).data();
+  assert.equal(mark.state, 'replaced');
+  assert.equal(mark.uid, 'A');
+  assert.ok(!JSON.stringify(mark).includes(TOKEN_A), 'no plain token is stored');
+  google.subs[TOKEN_A] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_1_monthly', exp);
+  const r = await verify('A', 'cameras_1_monthly', TOKEN_A);
+  assert.equal(r.status, 200);
+  assert.equal(r.body.replaced, true);
+  assert.equal((await user('A')).cameraCount, 3);
+  assert.equal((await verify('B', 'cameras_1_monthly', TOKEN_A)).status, 409);
+});
+
+test('plan change: another account\'s old record is left alone', async () => {
+  const exp = Date.now() + 30 * DAY;
+  google.subs[TOKEN_A] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_1_monthly', exp);
+  assert.equal((await verify('B', 'cameras_1_monthly', TOKEN_A)).status, 200);
+  google.subs[TOKEN_B] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_2_monthly', exp, { linkedPurchaseToken: TOKEN_A });
+  assert.equal((await verify('A', 'cameras_2_monthly', TOKEN_B)).status, 200);
+  const rec = (await db.collection('play_purchases').doc(play.tokenKey(TOKEN_A)).get()).data();
+  assert.equal(rec.uid, 'B');
+  assert.equal(rec.state, 'grant');
+  assert.equal(rec.replacedBy, undefined);
+  assert.equal((await user('B')).cameraCount, 1);
+});
+
 test('daily job: a Play plan near its end is re-checked (renewed -> extended, expired -> off)', async () => {
   const soon = Date.now() + DAY;
   google.subs[TOKEN_A] = sub('SUBSCRIPTION_STATE_ACTIVE', 'cameras_1_monthly', soon);
@@ -273,4 +329,8 @@ test('pure rules: product ids, decisions and the signed login', () => {
   assert.equal(jwt.split('.').length, 3);
   assert.equal(play.loadServiceAccount({ PLAY_SERVICE_ACCOUNT: 'not json' }), null);
   assert.equal(play.tokenKey(TOKEN_A).length, 64);
+  assert.equal(play.linkedToken({ linkedPurchaseToken: TOKEN_A }), TOKEN_A);
+  assert.equal(play.linkedToken({}), null);
+  assert.equal(play.linkedToken({ linkedPurchaseToken: 'bad token!!' }), null);
+  assert.equal(play.linkedToken(null), null);
 });

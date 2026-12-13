@@ -45,6 +45,12 @@ module.exports = function register(app, core) {
   const DOWN_MIN_WIDTH = parseFloat(process.env.DOWN_MIN_WIDTH) || 0.10;     // ignore very small (far away) people: box width as a fraction of the picture
   const DOWN_RADIUS = parseFloat(process.env.DOWN_RADIUS) || 0.10;           // "same place" = centre moved less than this
   const DOWN_KEEP_MISSING_SEC = envInt('DOWN_KEEP_MISSING_SEC', 45);          // keep a note this long after the person was last seen lying
+  // Better camera alerts (13 Dec 2026): a person cut off by the left, right or bottom edge of the picture can look
+  // "wide" while standing (for example only the head and shoulders are seen), so such a box never counts as lying.
+  const DOWN_EDGE = parseFloat(process.env.DOWN_EDGE) || 0.01;
+  // Only people the AI is fairly sure about count for Loitering and Person down (a bag next to any person still counts
+  // as "with someone", so this never adds bag alerts).
+  const WATCH_MIN_CONF = parseFloat(process.env.WATCH_MIN_CONF) || 0.4;
 
   // General settings
   const WATCH_MIN_GAP_SEC = envInt('WATCH_MIN_GAP_SEC', 3);                   // frames from one camera must be at least this far apart
@@ -165,6 +171,7 @@ module.exports = function register(app, core) {
 
     const personObjs = objects.filter(o => o.label === 'person').sort(byConfidence).slice(0, MAX_PERSON_TRACKS);
     const personBoxes = personObjs.map(o => o.box);
+    const surePersons = personObjs.filter(o => !(Number(o.confidence) < WATCH_MIN_CONF));
 
     const alertLog = (Array.isArray(state.alertLog) ? state.alertLog : []).filter(ms => now - ms < 3600000);
     let suppressed = 0;
@@ -224,7 +231,7 @@ module.exports = function register(app, core) {
     let loiterAlertSent = false;
     if (tools.loiter) {
       // The foot point (bottom middle of the person) is steadier than the centre of the box.
-      const people = personObjs.map(o => ({ x: (o.box[0] + o.box[2]) / 2, y: o.box[3] }))
+      const people = surePersons.map(o => ({ x: (o.box[0] + o.box[2]) / 2, y: o.box[3] }))
         .filter(p => !zone || (p.x >= zone[0] && p.x <= zone[2] && p.y >= zone[1] && p.y <= zone[3]));
       const { matched, usedT, usedB } = matchTracks(personTracks, people, PERSON_MATCH_DIST);
       const next = [], toAlert = [];
@@ -255,8 +262,9 @@ module.exports = function register(app, core) {
     let downTracks = Array.isArray(state.downTracks) ? state.downTracks : [];
     let downAlertSent = false, peopleLying = 0;
     if (tools.down) {
-      const shape = o => { const w = o.box[2] - o.box[0], h = o.box[3] - o.box[1]; return { w, h, lying: h > 0 && w >= DOWN_MIN_WIDTH && w / h >= DOWN_RATIO }; };
-      const lying = personObjs.filter(o => {
+      const cutByEdge = b => b[0] <= DOWN_EDGE || b[2] >= 1 - DOWN_EDGE || b[3] >= 1 - DOWN_EDGE;
+      const shape = o => { const w = o.box[2] - o.box[0], h = o.box[3] - o.box[1]; return { w, h, lying: h > 0 && w >= DOWN_MIN_WIDTH && w / h >= DOWN_RATIO && !cutByEdge(o.box) }; };
+      const lying = surePersons.filter(o => {
         if (!shape(o).lying) return false;
         const [cx, cy] = centerOf(o.box);
         return !zone || (cx >= zone[0] && cx <= zone[2] && cy >= zone[1] && cy <= zone[3]);

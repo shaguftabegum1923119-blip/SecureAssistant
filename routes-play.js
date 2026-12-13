@@ -33,10 +33,26 @@ module.exports = function register(app, core) {
     return rec.token || null;
   };
 
-  async function applyPlanDecision(uid, prod, d, rec) {
+  // Plan change (13 Dec 2026, BILLING_PLAN.md section 7): when a new plan replaces an old one (linkedKey = the old
+  // token's record), the old record is marked "replaced" and is never counted again: an old token sent later
+  // (restore, daily check) cannot bring back the old camera count or turn the plan off. Only this account's own
+  // record is marked; a record of another account is left alone (its own daily check sees Google's answer).
+  async function applyPlanDecision(uid, prod, d, rec, linkedKey = null) {
     const userRef = db.collection('users').doc(uid);
+    const recRef = db.collection('play_purchases').doc(rec.key);
+    const oldRef = linkedKey && linkedKey !== rec.key ? db.collection('play_purchases').doc(linkedKey) : null;
     return db.runTransaction(async t => {
       const u = (await t.get(userRef)).data() || {};
+      const r = (await t.get(recRef)).data() || {};
+      const old = oldRef ? (await t.get(oldRef)).data() : null;
+      const replaced = r.state === 'replaced';
+      if (replaced) {
+        t.set(recRef, { uid, productId: prod.id, kind: 'plan', tokenEnc: encryptText(rec.token, uid), token: FV.delete(), autoRenew: false, updated: Date.now() }, { merge: true });
+        return { expiry: u.planExpiry || 0, replaced: true };
+      }
+      if (oldRef && d.action === 'grant' && (!old || !old.uid || old.uid === uid)) {
+        t.set(oldRef, { uid, kind: 'plan', state: 'replaced', replacedBy: rec.key, autoRenew: false, updated: Date.now(), ...(old ? {} : { created: Date.now() }) }, { merge: true });
+      }
       if (d.action === 'grant') {
         // A plan bought on the website (Razorpay) that lasts longer is kept.
         const other = u.billingSource === 'play' ? 0 : (u.planExpiry || 0);
@@ -52,7 +68,7 @@ module.exports = function register(app, core) {
         uid, productId: prod.id, kind: 'plan', tokenEnc: encryptText(rec.token, uid), token: FV.delete(), state: d.action, expiry: d.expiry || null,
         autoRenew: !!d.autoRenew, test: !!d.test, updated: Date.now(), ...(rec.isNew ? { created: Date.now() } : {})
       }, { merge: true });
-      return Math.max(d.expiry || 0, u.billingSource === 'play' ? 0 : (u.planExpiry || 0));
+      return { expiry: Math.max(d.expiry || 0, u.billingSource === 'play' ? 0 : (u.planExpiry || 0)), replaced: false };
     });
   }
 
@@ -60,10 +76,13 @@ module.exports = function register(app, core) {
     const sub = await playApi.getSubscription(token);
     const d = play.subscriptionDecision(sub, prod.id, Date.now());
     if (d.action === 'refuse') throw httpError(d.status, d.message);
-    const expiry = await applyPlanDecision(uid, prod, d, rec);
+    const linked = play.linkedToken(sub);
+    const out = await applyPlanDecision(uid, prod, d, rec, linked ? play.tokenKey(linked) : null);
+    // An old plan that a newer one replaced: nothing changes; the account keeps the newer plan.
+    if (out.replaced) return { kind: 'plan', expiry: out.expiry, autoRenew: false, replaced: true };
     if (d.action === 'revoke') throw httpError(410, 'This subscription has ended. Please buy a plan again.');
     if (d.needsAck) await playApi.acknowledgeSubscription(prod.id, token).catch(e => log('warn', 'play_ack_failed', { code: e.code }));
-    return { kind: 'plan', expiry, autoRenew: !!d.autoRenew };
+    return { kind: 'plan', expiry: out.expiry, autoRenew: !!d.autoRenew };
   }
 
   async function verifyPack(uid, prod, token, rec) {
@@ -105,7 +124,8 @@ module.exports = function register(app, core) {
     // uid null: the account that bought it was deleted; the same Google account may restore the plan on a new account
     // (a storage pack is still granted only once).
     if (existing && existing.uid && existing.uid !== uid) throw httpError(409, 'This purchase belongs to another account.');
-    if (existing && existing.productId !== prod.id) throw httpError(409, 'This purchase is for a different plan.');
+    // A record without a product id was written by a plan change (the old plan, marked "replaced").
+    if (existing && existing.productId && existing.productId !== prod.id) throw httpError(409, 'This purchase is for a different plan.');
     const rec = { key, token: b.purchaseToken, isNew: !existing };
 
     let out;

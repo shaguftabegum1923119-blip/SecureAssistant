@@ -14,6 +14,17 @@ const MODELS = {
   haiku: process.env.ANTHROPIC_MODEL_HAIKU || PRICING.models.haiku.id,
   gemini: process.env.GEMINI_MODEL || PRICING.models.gemini.id
 };
+// Claude Haiku 5.5 and Sonnet 5.5 think by default, and thinking counts toward max_tokens. Our caps are sized for a
+// short answer only (250 tokens, 5 for the live check), so the thinking could use them up and the reply would end
+// before any text: an empty answer, then "Abdul Wahab is busy" (502) when the fallback also fails (docs/WAHAB_502.md).
+// Thinking is turned off for these two models, as the older models ran. Haiku 5.5 takes { type: 'disabled' } (fine at
+// its default effort, medium); Sonnet 5.5 refuses that and takes { type: 'between_tools' } (fine at its default, high).
+// Any other model name gets no thinking field, as before.
+const THINKING_OFF = {
+  'claude-haiku-5-5': { type: 'disabled' },
+  'claude-sonnet-5-5': { type: 'between_tools' }
+};
+const thinkingOff = model => THINKING_OFF[String(model || '')] || null;
 // USD per 1 million tokens now live in config/ai_pricing.json (checked on the providers' official pages, 7 Dec 2026).
 // This table is kept for the old callers; aiPricing.estimateCostUsd is the real cost function.
 const PRICE_USD_PER_M = {
@@ -128,7 +139,10 @@ function makeProviders(fetchFn, env = process.env) {
       const r = await fetchFn('https://api.anthropic.com/v1/messages', {
         method: 'POST', signal: ctl.signal,
         headers: { 'content-type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-        body: JSON.stringify({ model: MODELS[kind], max_tokens: maxTokens, system, messages: [...history, { role: 'user', content }] })
+        body: JSON.stringify({
+          model: MODELS[kind], max_tokens: maxTokens, system, messages: [...history, { role: 'user', content }],
+          ...(thinkingOff(MODELS[kind]) ? { thinking: thinkingOff(MODELS[kind]) } : {})
+        })
       });
       if (!r.ok) throw Object.assign(new Error('Claude HTTP ' + r.status), { code: await errorCode('claude', r) });
       const out = await r.json();
@@ -167,5 +181,5 @@ module.exports = {
   MODELS, PRICE_USD_PER_M, USD_INR, CAP_SHARE, FREE_DAILY_CAP_INR, GLOBAL_DAILY_CAP_INR, GLOBAL_ALERT_SHARE,
   CAP_REPLY, BUSY_REPLY, LIGHT_MAX_CHARS, CACHE_TTL_MS,
   costInr, customerCapInr, customerCapReached, globalCapReached, shouldAlertGlobal,
-  DEEP_RE, classify, routePlan, runPlan, normalize, cacheKey, cacheFresh, makeProviders
+  DEEP_RE, classify, routePlan, runPlan, normalize, cacheKey, cacheFresh, makeProviders, thinkingOff
 };

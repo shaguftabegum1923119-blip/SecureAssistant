@@ -267,6 +267,33 @@ test('providers: the empty-credit signals become CREDIT_EMPTY (Claude 400 text, 
   await assert.rejects(mk(500, 'credit balance').claude('haiku', 's', [], 't', 10), e => e.code === 'HTTP_500');
 });
 
+test('Wahab 502 (11 Dec): thinking is turned off for Haiku 5.5 and Sonnet 5.5, so the short cap is for the answer', async () => {
+  // The exact values these two models accept (Sonnet 5.5 refuses "disabled"); any other model gets no thinking field.
+  assert.deepEqual(R.thinkingOff('claude-haiku-5-5'), { type: 'disabled' });
+  assert.deepEqual(R.thinkingOff('claude-sonnet-5-5'), { type: 'between_tools' });
+  assert.equal(R.thinkingOff('claude-haiku-4-5'), null);
+  assert.equal(R.thinkingOff(''), null);
+  const seen = [];
+  const f = async (url, o) => { seen.push(JSON.parse(o.body)); return { ok: true, status: 200, json: async () => ({
+    content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 1 } }) }; };
+  const p = R.makeProviders(f, { ANTHROPIC_API_KEY: 'test-only' });
+  await p.claude('haiku', 's', [], [{ type: 'text', text: 'Hello' }], 250);
+  await p.claude('sonnet', 's', [], [{ type: 'text', text: 'Hello' }], 700);
+  const want = m => R.thinkingOff(m) || undefined;
+  assert.deepEqual(seen[0].thinking, want(R.MODELS.haiku));
+  assert.deepEqual(seen[1].thinking, want(R.MODELS.sonnet));
+  assert.equal(seen[0].max_tokens, 250);
+  assert.equal(seen[0].temperature, undefined); // never sent: Haiku 5.5 refuses non-default sampling values
+  // What went wrong before: a reply that is only a thinking block (the cap was used up) is an EMPTY answer, so the
+  // step fails; with no working fallback the route answers 502 "Abdul Wahab is busy".
+  const thinkingOnly = R.makeProviders(async () => ({ ok: true, status: 200, json: async () => ({
+    content: [{ type: 'thinking', thinking: '', signature: 'x' }], stop_reason: 'max_tokens', usage: { input_tokens: 10, output_tokens: 250 } }) }),
+  { ANTHROPIC_API_KEY: 'test-only' });
+  const call = thinkingOnly.callStep({ system: 's', history: [], content: [{ type: 'text', text: 'Hello' }], text: 'Hello', maxTokens: 250 });
+  await assert.rejects(R.runPlan([{ provider: 'claude', kind: 'haiku' }, { provider: 'gemini', kind: 'gemini' }], call),
+    e => e.failed.length === 2 && e.failed[0].code === 'EMPTY' && e.failed[1].code === 'NO_KEY');
+});
+
 test('Gemini with search: the tool is requested only when asked, search queries and thinking tokens are counted', async () => {
   const seen = [];
   const f = async (url, o) => { seen.push(JSON.parse(o.body)); return { ok: true, status: 200, json: async () => ({

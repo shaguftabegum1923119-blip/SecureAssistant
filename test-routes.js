@@ -436,6 +436,32 @@ test('review: a login-update error never sends the Firebase text back', async ()
   assert.ok(!JSON.stringify(r2.body).includes('secret detail'));
 });
 
+test('sign up (12 Dec): Firebase errors get their real status and code, never a 500 and never the Firebase text', async () => {
+  const body = { email: 'new.person@example.com', password: 'Good#Pass1', name: 'New Person', address: 'Shop 1' };
+  const cases = [
+    ['auth/email-already-exists', 409, 'EMAIL_EXISTS'], ['auth/invalid-password', 400, 'WEAK_PASSWORD'],
+    ['auth/password-does-not-meet-requirements', 400, 'WEAK_PASSWORD'], ['auth/invalid-email', 400, 'INVALID_EMAIL'],
+    ['auth/too-many-requests', 429, 'TOO_MANY']
+  ];
+  for (const [fbCode, status, apiCode] of cases) {
+    const e = new Error('Firebase detail new.person@example.com internal 77'); e.code = fbCode;
+    fakes.fakeAuth.failCreate = e;
+    const r = await call('POST', '/api/auth/register', { body });
+    assert.equal(r.status, status, fbCode);
+    assert.equal(r.body.code, apiCode, fbCode);
+    assert.ok(!JSON.stringify(r.body).includes('internal 77'), fbCode);
+  }
+  // The server's own checks carry the same codes.
+  assert.equal((await call('POST', '/api/auth/register', { body: { ...body, password: 'weakpass' } })).body.code, 'WEAK_PASSWORD');
+  assert.equal((await call('POST', '/api/auth/register', { body: { ...body, email: 'not-an-email' } })).body.code, 'INVALID_EMAIL');
+  // An unknown Firebase failure is still a server error (500), and a good sign up still works.
+  fakes.fakeAuth.failCreate = new Error('backend down');
+  assert.equal((await call('POST', '/api/auth/register', { body })).status, 500);
+  const ok = await call('POST', '/api/auth/register', { body });
+  assert.equal(ok.status, 200);
+  assert.ok(ok.body.token);
+});
+
 test('review: team entries need a name, a sane phone and only known permissions', async () => {
   await seedUser('A');
   assert.equal((await call('POST', '/api/team/add-holder', { headers: tok('A'), body: { name: '' } })).status, 400);
@@ -842,6 +868,60 @@ test('support chat: a customer with a plan has no message limit; the allowance i
     assert.equal(r.body.capped, 'allowance');
     assert.equal(r.body.canRequestApproval, true);
   });
+});
+
+// 12 Dec 2026 (owner's order): Support explains the app; Abdul Wahab is a separate advisor page. 15 real-style
+// questions. No real AI is called: each question checks that the instructions Support receives hold the facts and
+// rules a correct answer needs, and never the wrong ones.
+const SUPPORT_15 = [
+  ['How do I add a camera?', [/Home > Cameras > Add a camera/, /IP address \(RTSP\), Serial number or TV link/]],
+  ['Purane phone ko camera kaise banaun?', [/Use this phone as a camera/]],
+  ['How do I change the app language?', [/Settings > Language/, /Change language/]],
+  ['How do I talk to Abdul Wahab?', [/Home > Abdul Wahab/, /needs an active plan/]],
+  ['Abdul Wahab, meri dukaan ki sales kaise badhaun?', [/You are NOT Abdul Wahab/, /tell them to open Home > Abdul Wahab and ask there/, /Never tell them to type Abdul Wahab questions in Support/]],
+  ['Is my chat end-to-end encrypted?', [/stored encrypted on our server/, /Never say "end-to-end"/]],
+  ['Chor ghus gaya hai dukaan mein, kya karun?', [/NOT an emergency service/, /call 112/]],
+  ['Can I pay on your website?', [/paid only through Google Play/, /Never give or mention a website, a web payment link, Razorpay or a UPI ID/]],
+  ['The plan page says Coming soon. How do I pay?', [/payments are not open yet/]],
+  ['How much for 5 cameras a month?', [/5 cameras cost Rs 420/]],
+  ['Why does my storage show 0 GB?', [/free 5 GB comes after a phone number is verified/, /Settings > Phone number > Verify/]],
+  ['I want a refund', [/Approvals tab/, /Never promise a refund/]],
+  ['How do I delete my account?', [/Team and profile > Delete my account/]],
+  ['Live video stops after 5 minutes, why?', [/up to 5 minutes, 20 minutes a day/]],
+  ['How do I add my staff?', [/up to 3 app holders and any number of staff/]]
+];
+
+test('support chat (12 Dec): 15 app questions - Support is not Abdul Wahab, knows the app, and keeps the rules', async () => {
+  await seedUser('P', paid);
+  for (const [question, needs] of SUPPORT_15) {
+    const seen = [];
+    await withAi({ anthropic: 'test-only' }, aiFake({ seen, haiku: 'ok' }), async () => {
+      const r = await call('POST', '/api/support/chat', { headers: tok('P'), body: { message: question } });
+      assert.equal(r.status, 200, question);
+    });
+    const a = seen.find(s => s.role === 'answer');
+    assert.ok(a, question);
+    const sys = String(a.system);
+    for (const re of needs) assert.match(sys, re, `${question} -> needs ${re}`);
+    // never the old mix-up or a wrong promise
+    assert.doesNotMatch(sys, /You are Abdul Wahab/, question);
+    assert.doesNotMatch(sys, /https?:\/\/|www\./i, `${question}: no web address in Support`);
+    assert.doesNotMatch(sys, /end-to-end encrypted(?!" or)/i, question);
+    assert.doesNotMatch(sys, /type .*Abdul Wahab questions here/i, question);
+  }
+});
+
+test('wahab (12 Dec): the advisor keeps the same privacy and payment rules (stored encrypted, no website link, 112)', async () => {
+  await seedUser('A', paid);
+  const seen = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen }), async () => {
+    await wahab('A', { message: 'How can I arrange the shelves in my shop?' });
+  });
+  const sys = String(seen.find(s => s.role === 'answer').system);
+  assert.match(sys, /chats are stored encrypted on our server/);
+  assert.match(sys, /Never say "end-to-end"/);
+  assert.match(sys, /Never give or mention a website, a web payment link, Razorpay or a UPI ID/);
+  assert.match(sys, /not an emergency service, call 112 first/);
 });
 
 test('cleanup: the public /paytest page is gone and the old FlutterFlow websites are no longer allowed', async () => {
@@ -2386,4 +2466,85 @@ test('deletion (G2, G11): bought live minutes go with the account; old pairing c
   assert.equal(r.status, 200);
   const has = async (c, id) => (await db.collection(c).doc(id).get()).exists;
   assert.deepEqual([await has('secure_codes', 'OLD1'), await has('secure_codes', 'NEW1'), await has('share_links', 's_old'), await has('share_links', 's_new')], [false, true, false, true]);
+});
+
+// ---- Better camera alerts (13 Dec 2026, BETA_TOOLS_REPORT.md): fewer wrong alerts ----
+async function withFrames(detectFn, run) {
+  const realNow = Date.now, oldPy = app.locals.callPythonAI, oldBoxes = app.locals.detectBoxes;
+  const clock = { t: Date.parse('2026-12-13T02:00:00Z') }; // 2 AM UTC: inside closed hours 22 to 7
+  Date.now = () => clock.t;
+  app.locals.callPythonAI = async () => ({ type: 'image', detections: detectFn() });
+  app.locals.detectBoxes = async () => ({ objects: detectFn() });
+  try { await run(clock); } finally { Date.now = realNow; app.locals.callPythonAI = oldPy; app.locals.detectBoxes = oldBoxes; }
+}
+const framePic = { buffer: Buffer.from('JPEG'), size: 4, mimetype: 'image/jpeg', originalname: 'f.jpg' };
+const sendCount = (cameraId = 'cam1') => call('POST', '/api/analytics/frame', { headers: tok('A'), body: { cameraId }, file: framePic });
+const person = (confidence = 0.9) => ({ label: 'person', confidence });
+
+test('better alerts: Intrusion needs a sure person in 2 pictures within 2 minutes; one wrong picture sends nothing', async () => {
+  await seedUser('A', { ...paid, timezone: 'UTC', alertSettings: { intrusionEnabled: true, closedFromHour: 22, closedToHour: 7 } });
+  let dets = [person()];
+  await withFrames(() => dets, async clock => {
+    let r = await sendCount();
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.deepEqual(r.body.alertsCreated, [], 'the first picture alone sends nothing');
+    clock.t += 3 * 60 * 1000; // 3 minutes later: too late to confirm, counts as a new first picture
+    assert.deepEqual((await sendCount()).body.alertsCreated, []);
+    clock.t += 30 * 1000;
+    assert.deepEqual((await sendCount()).body.alertsCreated, ['Intrusion'], 'confirmed by a 2nd picture');
+    clock.t += 30 * 1000;
+    assert.deepEqual((await sendCount()).body.alertsCreated, [], 'no second alert within 10 minutes');
+    // A person the AI is not sure about never counts for an alert, but is still counted in the report.
+    await seedUser('A', { ...paid, timezone: 'UTC', alertSettings: { intrusionEnabled: true, closedFromHour: 22, closedToHour: 7 } });
+    dets = [person(0.2)];
+    for (let i = 0; i < 3; i++) { clock.t += 20 * 1000; r = await sendCount(); assert.deepEqual(r.body.alertsCreated, []); assert.equal(r.body.personCount, 1); }
+    // Daytime: open hours, no alert.
+    dets = [person()];
+    clock.t = Date.parse('2026-12-13T12:00:00Z');
+    await sendCount(); clock.t += 20 * 1000;
+    assert.deepEqual((await sendCount()).body.alertsCreated, []);
+  });
+  const u = (await db.collection('users').doc('A').get()).data();
+  assert.ok(!JSON.stringify(u.alertPending || {}).includes('JPEG'), 'only times are kept, never a picture');
+});
+
+test('better alerts: Crowd needs the limit in 2 pictures; unsure people do not count; cameras are separate', async () => {
+  await seedUser('A', { ...paid, timezone: 'UTC', alertSettings: { crowdEnabled: true, crowdLimit: 3 } });
+  let dets = [person(), person(), person(0.25)];
+  await withFrames(() => dets, async clock => {
+    assert.deepEqual((await sendCount()).body.alertsCreated, []);
+    clock.t += 20 * 1000;
+    assert.deepEqual((await sendCount()).body.alertsCreated, [], 'only 2 sure people: under the limit');
+    dets = [person(), person(), person()];
+    clock.t += 20 * 1000;
+    assert.deepEqual((await sendCount()).body.alertsCreated, []);
+    clock.t += 20 * 1000;
+    assert.deepEqual((await sendCount('cam2')).body.alertsCreated, [], 'another camera has its own count');
+    clock.t += 20 * 1000;
+    const r = await sendCount();
+    assert.deepEqual(r.body.alertsCreated, ['Crowd']);
+  });
+  const crowd = [...fakes.store.col('alerts').values()].filter(a => a.alertType === 'Crowd');
+  assert.equal(crowd.length, 1);
+  assert.match(crowd[0].message, /^3 people detected on camera cam1 \(limit 3\)/);
+});
+
+test('better alerts: Person down ignores a "wide" person cut by the picture edge and an unsure person', async () => {
+  await seedUser('A', { ...paid, timezone: 'UTC' });
+  let dets = [{ label: 'person', confidence: 0.9, box: [0.3, 0.7, 0.8, 1.0] }]; // head and shoulders at the bottom edge
+  await withFrames(() => dets, async clock => {
+    for (let i = 0; i < 4; i++) {
+      const r = await call('POST', '/api/watch/frame', { headers: tok('A'), body: { cameraId: 'cam1', tools: 'down', downSeconds: '15' }, file: framePic });
+      assert.equal(r.status, 200, JSON.stringify(r.body));
+      assert.equal(r.body.alertSent, false);
+      assert.equal(r.body.peopleLying, 0);
+      clock.t += 10000;
+    }
+    dets = [{ label: 'person', confidence: 0.3, box: [0.2, 0.5, 0.6, 0.7] }]; // lying, but the AI is not sure
+    for (let i = 0; i < 6; i++) {
+      const r = await call('POST', '/api/watch/frame', { headers: tok('A'), body: { cameraId: 'cam1', tools: 'down,loiter', downSeconds: '15', loiterSeconds: '30' }, file: framePic });
+      assert.equal(r.body.alertSent, false);
+      clock.t += 10000;
+    }
+  });
 });

@@ -291,6 +291,13 @@ module.exports = function register(app, core) {
   const VEHICLE_LABELS = ['car', 'motorcycle', 'bus', 'truck', 'bicycle'];
   const inClosedHours = (hour, from, to) => from != null && to != null && from !== to && (from < to ? hour >= from && hour < to : hour >= from || hour < to);
   const camKeyOf = id => String(id || 'default').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 40);
+  // Better camera alerts (13 Dec 2026, docs/BETA_TOOLS_REPORT.md): fewer wrong Intrusion and Crowd alerts.
+  // - Only people the AI is fairly sure about count for an alert (ALERT_MIN_CONF); the counts in reports stay as before.
+  // - The same thing must be seen in 2 pictures from that camera within ALERT_CONFIRM_SEC, so one wrong picture never
+  //   sends an alert. Only a time is kept for this (alertPending), never a picture.
+  const ALERT_MIN_CONF = parseFloat(process.env.ALERT_MIN_CONF) || 0.4;
+  const ALERT_CONFIRM_MS = envInt('ALERT_CONFIRM_SEC', 120) * 1000;
+  app.locals.callPythonAI = callPythonAI; // a test can replace it
 
   app.get('/api/settings/alerts', auth, wrap(async (req, res) => {
     const u = (await db.collection('users').doc(req.user.uid).get()).data() || {};
@@ -409,24 +416,32 @@ module.exports = function register(app, core) {
       const fq = await takeDaily(uid, 'free_frame', envInt('FREE_FRAMES_DAILY', 100), u.timezone);
       if (!fq.allowed) throw httpError(429, 'Free people counting limit for today reached. It resets at midnight in your timezone, or start a plan.');
     }
-    const r = await callPythonAI(req.file.buffer, req.file.originalname || 'frame.jpg', uid, 1);
+    const r = await app.locals.callPythonAI(req.file.buffer, req.file.originalname || 'frame.jpg', uid, 1);
     if (r.error) throw httpError(502, r.message);
     const dets = r.detections || [];
     const personCount = dets.filter(d => d.label === 'person').length;
     const vehicleCount = dets.filter(d => VEHICLE_LABELS.includes(d.label)).length;
+    const surePeople = dets.filter(d => d.label === 'person' && !(Number(d.confidence) < ALERT_MIN_CONF)).length;
     const now = Date.now();
     await db.collection('footfall').add({ uid, cameraId: req.body.cameraId || null, personCount, vehicleCount, created: now });
-    const st = u.alertSettings || {}, last = u.alertLast || {}, key = camKeyOf(req.body.cameraId), camName = req.body.cameraId ? `camera ${req.body.cameraId}` : 'your camera';
-    const triggered = [], stamps = {};
-    if (st.intrusionEnabled && personCount > 0 && inClosedHours(localParts(now, u.timezone).hour, st.closedFromHour, st.closedToHour) && now - (last['intrusion_' + key] || 0) > 10 * 60 * 1000) {
+    const st = u.alertSettings || {}, last = u.alertLast || {}, pend = u.alertPending || {}, key = camKeyOf(req.body.cameraId), camName = req.body.cameraId ? `camera ${req.body.cameraId}` : 'your camera';
+    const triggered = [], stamps = {}, pending = {};
+    // True when this is the 2nd picture within the confirm time; the 1st picture only notes the time.
+    const confirmed = name => {
+      const k = name + '_' + key, before = Number(pend[k]) || 0;
+      pending[k] = now;
+      return now - before <= ALERT_CONFIRM_MS;
+    };
+    if (st.intrusionEnabled && surePeople > 0 && inClosedHours(localParts(now, u.timezone).hour, st.closedFromHour, st.closedToHour) && now - (last['intrusion_' + key] || 0) > 10 * 60 * 1000 && confirmed('intrusion')) {
       triggered.push(await createAlert(uid, u, { cameraId: req.body.cameraId, alertType: 'Intrusion', message: `A person was detected on ${camName} during closed hours.` }));
       stamps['intrusion_' + key] = now;
     }
-    if (st.crowdEnabled && st.crowdLimit > 0 && personCount >= st.crowdLimit && now - (last['crowd_' + key] || 0) > 15 * 60 * 1000) {
-      triggered.push(await createAlert(uid, u, { cameraId: req.body.cameraId, alertType: 'Crowd', message: `${personCount} people detected on ${camName} (limit ${st.crowdLimit}).` }));
+    if (st.crowdEnabled && st.crowdLimit > 0 && surePeople >= st.crowdLimit && now - (last['crowd_' + key] || 0) > 15 * 60 * 1000 && confirmed('crowd')) {
+      triggered.push(await createAlert(uid, u, { cameraId: req.body.cameraId, alertType: 'Crowd', message: `${surePeople} people detected on ${camName} (limit ${st.crowdLimit}).` }));
       stamps['crowd_' + key] = now;
     }
-    if (Object.keys(stamps).length) await db.collection('users').doc(uid).set({ alertLast: stamps }, { merge: true });
+    const upd = { ...(Object.keys(stamps).length ? { alertLast: stamps } : {}), ...(Object.keys(pending).length ? { alertPending: pending } : {}) };
+    if (Object.keys(upd).length) await db.collection('users').doc(uid).set(upd, { merge: true });
     res.json({ success: true, personCount, vehicleCount, alertsCreated: triggered.map(a => a.alertType), stored: 'counts only - image not saved' });
   }));
 

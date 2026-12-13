@@ -147,7 +147,12 @@ const fakeAuth = {
     if (!m) { const e = new Error('bad token'); e.code = 'auth/argument-error'; throw e; }
     return { uid: m[1], email: `${m[1]}@example.test`, email_verified: !m[1].endsWith('_nv'), phone_number: m[2] };
   },
-  async createUser(u) { authCalls.push(['createUser']); return { uid: 'new' + Math.random().toString(36).slice(2, 8), ...u }; },
+  // A test can set fakeAuth.failCreate to an error; the next createUser call throws it.
+  async createUser(u) {
+    authCalls.push(['createUser']);
+    if (fakeAuth.failCreate) { const e = fakeAuth.failCreate; fakeAuth.failCreate = null; throw e; }
+    return { uid: 'new' + Math.random().toString(36).slice(2, 8), ...u };
+  },
   async deleteUser(uid) { authCalls.push(['deleteUser', uid]); },
   // A test can set fakeAuth.failUpdate to an error; the next updateUser call throws it.
   async updateUser(uid) {

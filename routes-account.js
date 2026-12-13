@@ -10,6 +10,19 @@ module.exports = function register(app, core) {
   const PHONE_RE = /^\+[1-9]\d{7,14}$/;
   const isEmail = v => typeof v === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
   const isStrongPassword = p => typeof p === 'string' && p.length >= 8 && /[a-z]/.test(p) && /[A-Z]/.test(p) && /\d/.test(p) && /[^A-Za-z0-9]/.test(p);
+  const PW_RULE = 'Password needs 8+ characters with upper, lower, number and symbol';
+  const coded = (status, message, apiCode) => Object.assign(httpError(status, message), { apiCode });
+  // Sign up (12 Dec 2026): a Firebase login error gets its real status and a stable code, so the app can say the real
+  // cause in the customer's language. Before, it became a 500 and the app said "Our server is not available right now".
+  // The Firebase text itself is never sent back (it can hold the email or internal details).
+  function signupError(e) {
+    const code = String((e && e.code) || '');
+    if (code === 'auth/email-already-exists') return coded(409, 'This email already has an account. Please log in.', 'EMAIL_EXISTS');
+    if (code === 'auth/invalid-email') return coded(400, 'Valid email required', 'INVALID_EMAIL');
+    if (code === 'auth/invalid-password' || code === 'auth/password-does-not-meet-requirements') return coded(400, PW_RULE, 'WEAK_PASSWORD');
+    if (code === 'auth/too-many-requests') return coded(429, 'Too many tries. Please wait a little and try again.', 'TOO_MANY');
+    return e;
+  }
   const registerLimiter = rateLimit({ windowMs: 60 * 60 * 1000, max: 20, keyGenerator: clientIp, message: { error: 'Too many requests - try again later', code: 'TOO_MANY' } });
 
   // ---------- PUBLIC DATA ----------
@@ -60,10 +73,12 @@ module.exports = function register(app, core) {
 
   app.post('/api/auth/register', registerLimiter, wrap(async (req, res) => {
     const b = req.body || {};
-    if (!isEmail(b.email)) throw httpError(400, 'Valid email required');
-    if (!isStrongPassword(b.password)) throw httpError(400, 'Password needs 8+ characters with upper, lower, number and symbol');
+    if (!isEmail(b.email)) throw coded(400, 'Valid email required', 'INVALID_EMAIL');
+    if (!isStrongPassword(b.password)) throw coded(400, PW_RULE, 'WEAK_PASSWORD');
     const phoneOk = b.phone ? (await verifyPhoneToken(b.phone, b.phoneIdToken), true) : false;
-    const user = await authAdmin.createUser({ email: b.email, password: b.password, displayName: b.name || undefined, photoURL: b.photoUrl || undefined });
+    let user;
+    try { user = await authAdmin.createUser({ email: b.email, password: b.password, displayName: b.name || undefined, photoURL: b.photoUrl || undefined }); }
+    catch (e) { throw signupError(e); }
     try {
       const doc = buildUserDoc(user.uid, b, { phone: phoneOk ? b.phone : '', phoneVerified: phoneOk });
       await db.collection('users').doc(user.uid).set(doc, { merge: true });
@@ -127,8 +142,8 @@ module.exports = function register(app, core) {
       try { await authAdmin.updateUser(selfUid, authUpdate); }
       catch (e) {
         const code = String(e.code || '');
-        if (code === 'auth/email-already-exists') throw httpError(409, 'This email is already used by another account.');
-        if (code === 'auth/invalid-email') throw httpError(400, 'Valid email required');
+        if (code === 'auth/email-already-exists') throw coded(409, 'This email is already used by another account.', 'EMAIL_EXISTS');
+        if (code === 'auth/invalid-email') throw coded(400, 'Valid email required', 'INVALID_EMAIL');
         throw httpError(400, 'Could not update the login details. Please try again.');
       }
     }

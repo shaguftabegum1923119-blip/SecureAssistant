@@ -130,6 +130,12 @@ function subscriptionDecision(sub, productId, nowMs) {
       return { action: 'refuse', status: 502, code: 'UNKNOWN_STATE', message: 'Google Play gave an unknown answer. Please try again later.' };
   }
 }
+// Plan change (13 Dec 2026): a new plan that replaces an old one has a NEW token, and Google links it to the old
+// token in linkedPurchaseToken. Returns that old token (or null). It comes from Google, never from the app.
+function linkedToken(sub) {
+  const t = sub && sub.linkedPurchaseToken;
+  return validToken(t) ? t : null;
+}
 // products.get: purchaseState 0 purchased, 1 canceled, 2 pending; acknowledgementState 0 = not yet.
 function productDecision(p) {
   const state = Number(p && p.purchaseState);
@@ -140,5 +146,5 @@ function productDecision(p) {
 
 module.exports = {
   DAY_MS, PLAN_RE, PACK_RE, TOKEN_URL, SCOPE, API,
-  parseProduct, validToken, tokenKey, loadServiceAccount, signedJwt, createPlayApi, subscriptionDecision, productDecision
+  parseProduct, validToken, tokenKey, loadServiceAccount, signedJwt, createPlayApi, subscriptionDecision, productDecision, linkedToken
 };
