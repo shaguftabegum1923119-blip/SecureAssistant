@@ -22,12 +22,13 @@ const today = () => new Date().toLocaleDateString('en-CA', { timeZone: 'UTC' });
 const PUBLIC = new Set([
   'GET /', 'GET /health', 'GET /api/languages', 'GET /api/countries', 'GET /api/categories', 'GET /api/categories/detailed',
   'GET /api/ai-tools', 'GET /api/agents', 'GET /api/cameras/methods', 'GET /api/camera/add-methods', 'GET /api/extras/catalog',
+  'GET /api/play/products', // the Play product list (13 Dec 2026): product ids and list prices only, nothing private
   'GET /api/help/pages', 'GET /api/help/page/:id', 'GET /api/help/categories', 'GET /api/help/category/:id',
   'GET /owner', // page only; their API calls need the owner's login
   'POST /api/auth/register', // creates an account (rate limited)
   'POST /api/client-error', // app crash reports (rate limited, no personal data)
   'GET /share/:token/download', // needs a valid share token
-  'POST /api/payment/webhook', 'POST /api/play/webhook', 'POST /api/dvr/heartbeat' // checked by signature / secret / bridge key
+  'POST /api/payment/webhook', 'POST /api/play/webhook', 'POST /api/dvr/heartbeat', 'POST /api/dvr/frame' // checked by signature / secret / bridge key
 ]);
 const CRON = r => r.path.startsWith('/api/cron/');
 const fill = p => p.replace(/:[A-Za-z]+/g, 'x');
@@ -534,7 +535,8 @@ function aiFake(opts = {}) {
       return { ok: true, status: 200, json: async () => ({ content: [{ type: 'text', text: opts[kind] || 'Short answer.' }], stop_reason: opts.stop || 'end_turn', usage: { input_tokens: 1000, output_tokens: 100 } }) };
     }
     const hasSearch = !!(b.tools && b.tools.length);
-    seen.push({ provider: 'gemini', model: 'gemini', role: 'answer', tools: b.tools, search: hasSearch });
+    const gSystem = b.systemInstruction && b.systemInstruction.parts && b.systemInstruction.parts[0] ? b.systemInstruction.parts[0].text : undefined;
+    seen.push({ provider: 'gemini', model: 'gemini', role: 'answer', tools: b.tools, search: hasSearch, system: gSystem });
     if (opts.geminiError) return opts.geminiError;
     const g = hasSearch && opts.grounded ? opts.grounded : { text: opts.geminiText || 'From Gemini.', queries: [] };
     return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: g.text }] }, groundingMetadata: { webSearchQueries: g.queries } }], usageMetadata: { promptTokenCount: 200, candidatesTokenCount: 50 } }) };
@@ -888,7 +890,8 @@ const SUPPORT_15 = [
   ['I want a refund', [/Approvals tab/, /Never promise a refund/]],
   ['How do I delete my account?', [/Team and profile > Delete my account/]],
   ['Live video stops after 5 minutes, why?', [/up to 5 minutes, 20 minutes a day/]],
-  ['How do I add my staff?', [/up to 3 app holders and any number of staff/]]
+  // 13 Dec: the owner is holder 1, so only 2 more people can be invited (core.js MAX_APP_HOLDERS, the app's ah_desc).
+  ['How do I add my staff?', [/Up to 3 app holders in all, including the main owner \(so the owner can invite 2 more people/, /any number of staff/]]
 ];
 
 test('support chat (12 Dec): 15 app questions - Support is not Abdul Wahab, knows the app, and keeps the rules', async () => {
@@ -922,6 +925,49 @@ test('wahab (12 Dec): the advisor keeps the same privacy and payment rules (stor
   assert.match(sys, /Never say "end-to-end"/);
   assert.match(sys, /Never give or mention a website, a web payment link, Razorpay or a UPI ID/);
   assert.match(sys, /not an emergency service, call 112 first/);
+});
+
+// 13 Dec 2026 (week queue item 4): the same 15 questions on the paths the 12 Dec test does not cover. (1) Claude is
+// down, so the Gemini backup answers: it must get the same Support rules, never search the web, and the chat is still
+// stored encrypted. (2) Every page and button name the guide gives is a real English text of the app
+// (lib/core/tr.dart). That part runs only when the app folder is next to this folder (not in the live folder).
+const GUIDE_NAMES = ['Start here', 'Cameras', 'Alerts', 'Live cameras', 'Abdul Wahab', 'Storage', 'Gold View', 'Team and profile',
+  'Set up my cameras', 'Settings', 'Language', 'Notification settings', 'Phone number', 'Verify', 'Change language', 'Add a camera',
+  'IP address (RTSP)', 'Serial number', 'TV link', 'Save', 'DVR and pairing code (Beta)', 'Use this phone as a camera', 'Monthly',
+  'Yearly', 'Continue', 'Help and legal', 'Delete my account', 'Chat', 'Tickets', 'Approvals', 'Voice', 'Photo', 'Coming soon',
+  'Payments in the app open soon', 'Call 112'];
+
+test('support chat (13 Dec): the 15 questions on the Gemini backup keep the rules; guide names are real app texts', async () => {
+  await seedUser('P', paid);
+  const claudeDown = { ok: false, status: 529, text: async () => '' };
+  let system = '';
+  for (const [question, needs] of SUPPORT_15) {
+    const seen = [];
+    await withAi(BOTH, aiFake({ seen, claudeError: claudeDown, geminiText: 'Backup answer.' }), async () => {
+      const r = await call('POST', '/api/support/chat', { headers: tok('P'), body: { message: question } });
+      assert.equal(r.status, 200, question);
+      assert.equal(r.body.reply, 'Backup answer.', question);
+    });
+    const g = seen.find(s => s.provider === 'gemini');
+    assert.ok(g && g.system, `${question}: the backup got no rules`);
+    assert.equal(g.search, false, `${question}: Support never searches the web`);
+    for (const re of needs) assert.match(g.system, re, `${question} (backup) -> needs ${re}`);
+    assert.doesNotMatch(g.system, /You are Abdul Wahab/, question);
+    assert.doesNotMatch(g.system, /https?:\/\/|www\./i, `${question}: no web address in Support`);
+    system = g.system;
+  }
+  const rows = (await db.collection('support_chats').where('uid', '==', 'P').get()).docs.map(d => d.data());
+  assert.equal(rows.length, 30, '15 questions and 15 answers');
+  for (const r of rows) assert.ok(String(r.message).startsWith('enc1:'), 'stored encrypted');
+
+  for (const name of GUIDE_NAMES) assert.ok(system.includes(name), `the guide names "${name}"`);
+  const trFile = path.join(__dirname, '..', 'lib', 'core', 'tr.dart');
+  if (!fs.existsSync(trFile)) return; // live folder: the app is not next to it
+  const dart = fs.readFileSync(trFile, 'utf8');
+  const en = dart.slice(dart.indexOf('const Map<String, String> _en = {'), dart.indexOf('const Map<String, String> kEnglishStrings'));
+  const texts = [...en.matchAll(/^\s*'[a-z0-9_]+':\s*'(.*)',\s*$/gm)].map(m => m[1].replace(/\\'/g, "'").trim().replace(/[.:]$/, '').toLowerCase());
+  assert.ok(texts.length > 500, 'the English texts were read');
+  for (const name of GUIDE_NAMES) assert.ok(texts.includes(name.toLowerCase()), `"${name}" is not a button or page name in the app`);
 });
 
 test('cleanup: the public /paytest page is gone and the old FlutterFlow websites are no longer allowed', async () => {
