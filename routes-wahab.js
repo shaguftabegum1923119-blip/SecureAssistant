@@ -188,6 +188,9 @@ module.exports = function register(app, core) {
     // The account data is the owner's; a chat belongs to the person who logged in (a holder never sees another holder's chat).
     const chatUid = req.actor && req.actor.uid ? req.actor.uid : uid;
     const lim = aiGuard.limits();
+    // The language the app shows now. Roman Hindi: the answer in English letters plus a Devanagari copy for Listen.
+    const appLang = aiRouter.appLanguage(req.body.language, u.language);
+    const romanHindi = aiRouter.isRomanHindi(appLang);
     const message = String(req.body.message || '').trim().slice(0, lim.maxInputChars);
     const files = mediaFiles(req);
     if (!message && !files.length) throw httpError(400, 'message or image required');
@@ -217,15 +220,17 @@ module.exports = function register(app, core) {
     const detailAsked = aiRouter.wantsDetail(message); // short answers by default; a higher output cap only when the customer asks for detail
     // The answer is tailored to the business areas in the system prompt, so they are part of the key.
     const scope = 'wahab:' + (req.body.categoryId ? String(Number(req.body.categoryId)) : [...(u.selectedCategories || [])].sort().join(','));
-    const key = cacheable ? aiRules.cacheKey(scope, u.language, faqKey || message) : null;
+    const key = cacheable ? aiRules.cacheKey(scope, appLang, faqKey || message) : null;
     const wt0 = getTime(req.body.timezone || u.timezone);
     const sealPair = (role, text, extra) => ({ uid: chatUid, role, message: chatCrypto.seal(text, chatUid), ...extra });
+    const speakField = s => (s ? { speak: chatCrypto.seal(s, chatUid) } : {}); // stored encrypted like the message
     if (key) {
       const hit = await cacheGet(key);
       if (hit) { // no AI call, no cost
+        const part = romanHindi ? aiRouter.splitRomanHindi(hit) : { text: hit, speak: null };
         await db.collection('chats').add(sealPair('user', message, { created: wt0.ts, createdAtExact: wt0.utcExact }));
-        await db.collection('chats').add(sealPair('assistant', hit, { created: wt0.ts + 1, createdAtExact: wt0.utcExact, fromCache: true }));
-        return res.json({ success: true, reply: hit, cached: true });
+        await db.collection('chats').add(sealPair('assistant', part.text, { created: wt0.ts + 1, createdAtExact: wt0.utcExact, fromCache: true, ...speakField(part.speak) }));
+        return res.json({ success: true, reply: part.text, ...(part.speak ? { speak: part.speak } : {}), cached: true });
       }
     }
 
@@ -326,7 +331,8 @@ module.exports = function register(app, core) {
       ...(cats.length ? ['CATEGORY STATUS (internal, system data): ' + categoryStatusLines(cats).join(' | ') + ' When the customer asks which of their categories work, answer from this using the words Working, Testing and Coming soon in the customer\'s language. Never offer, promise or imply anything that is Not available yet.'] : []),
       'Give concrete advice on things like when customers come, slow and busy hours, where to place products, when to run offers, staffing, crowd flow, traffic and signal timing, safety and security, whichever fits their area.',
       'Rules:',
-      `- LANGUAGE: reply in the customer's own language, script and style, never forced to English. Read the language from the customer's message itself, not only from the saved code (saved code: ${u.language || 'en'}). Hindi, Urdu, Telugu, Tamil, Bengali, Marathi or any Indian language typed in English letters (Hinglish, Roman Urdu, Roman Hindi, Roman Telugu) gets the same language in English letters; Devanagari gets Devanagari; Arabic script gets Arabic script. If the message mixes two languages (for example Hindi and English words), answer in the same mix and keep its main language. If you cannot tell the language (a very short message, only numbers, a name), answer in the app language (saved code) and, if that is also unknown, in simple English. Keep product names and numbers as they are.`,
+      `- LANGUAGE: reply in the customer's own language, script and style, never forced to English. Read the language from the customer's message itself, not only from the saved code (app language code: ${appLang}). Hindi, Urdu, Telugu, Tamil, Bengali, Marathi or any Indian language typed in English letters (Hinglish, Roman Urdu, Roman Hindi, Roman Telugu) gets the same language in English letters; Devanagari gets Devanagari; Arabic script gets Arabic script. If the message mixes two languages (for example Hindi and English words), answer in the same mix and keep its main language. If you cannot tell the language (a very short message, only numbers, a name), answer in the app language (app language code) and, if that is also unknown, in simple English. Keep product names and numbers as they are.`,
+      ...(romanHindi ? [aiRouter.ROMAN_HINDI_RULE] : []),
       '- Messages may be broken, misspelled, mixed-language, missing letters, or typed by voice (wrong, split or joined words, no punctuation): work out the most likely meaning from the words and the business context, and never mention the spelling mistakes or say you could not understand because of them. Ask one short question in the same language only if the meaning is truly unclear. Be respectful, short and practical.',
       wantDetail
         ? '- LENGTH: the customer asked for detail, so give a fuller, well-organised answer (up to about 300 words) with short headings or bullets. Always finish your last sentence.'
@@ -378,7 +384,8 @@ module.exports = function register(app, core) {
       content.push({ type: f.mimetype === 'application/pdf' ? 'document' : 'image', source });
     }
     content.push({ type: 'text', text });
-    const callStep = providers.callStep({ system, history: hist, content, text, maxTokens: aiRouter.answerCap(message, lim, deepAction) });
+    // Roman Hindi writes the answer twice (English letters, then Devanagari), so it may use more output tokens.
+    const callStep = providers.callStep({ system, history: hist, content, text, maxTokens: aiRouter.answerCap(message, lim, deepAction) * (romanHindi ? 3 : 1) });
 
     let ans;
     try { ans = await aiRules.runPlan(dec.plan, callStep); }
@@ -390,7 +397,8 @@ module.exports = function register(app, core) {
     await creditAlerts(ans.failed);
     await settle(ans, dec.reason, dec.escalated, true);
     // Sonnet is the last step only: asked once, for a stated reason.
-    const why = aiRouter.postEscalation({ answerText: ans.text, kind: ans.kind, message, hasPhoto: !!req.file, sonnetAllowed: sonnetOk });
+    const shownPart = romanHindi ? aiRouter.splitRomanHindi(ans.text).text : ans.text; // the Devanagari copy is not counted
+    const why = aiRouter.postEscalation({ answerText: shownPart, kind: ans.kind, message, hasPhoto: !!req.file, sonnetAllowed: sonnetOk });
     if (why) {
       try {
         const big = await aiRules.runPlan([{ provider: 'claude', kind: 'sonnet' }], callStep);
@@ -401,8 +409,13 @@ module.exports = function register(app, core) {
       }
     }
     let reply = aiRouter.stripMarker(ans.text); // the helper marker is never shown
+    let speak = null; // Roman Hindi: the Devanagari copy for Listen
+    if (romanHindi) ({ text: reply, speak } = aiRouter.splitRomanHindi(reply));
     if (!reply) throw httpError(502, 'Abdul Wahab is busy, please try again');
-    if (ans.truncated) reply = aiGuard.trimToSentence(reply); // never stop in the middle of a sentence
+    if (ans.truncated) { // never stop in the middle of a sentence
+      reply = aiGuard.trimToSentence(reply);
+      if (speak) speak = aiGuard.trimToSentence(speak);
+    }
     // Live information that could not be checked is said plainly.
     const liveMissed = dec.live && !(dec.plan[0].search && ans.provider === 'gemini');
     if (liveMissed) reply = `${reply}\n\n${aiGuard.NO_LIVE_NOTE}`;
@@ -410,11 +423,11 @@ module.exports = function register(app, core) {
     const wt = getTime(req.body.timezone || u.timezone);
     const chats = db.collection('chats');
     await chats.add(sealPair('user', message || mediaWord, { hasImage: !!req.file, mediaCount: files.length, categoryId: cats.length === 1 ? cats[0].id : null, created: wt.ts, createdAtExact: wt.utcExact }));
-    await chats.add(sealPair('assistant', reply, { created: wt.ts + 1, createdAtExact: wt.utcExact, model: ans.kind, provider: ans.provider }));
+    await chats.add(sealPair('assistant', reply, { created: wt.ts + 1, createdAtExact: wt.utcExact, model: ans.kind, provider: ans.provider, ...speakField(speak) }));
     await addDaily(uid, 'wahab', u.timezone); // a count for statistics, not a limit
     for (let i = 0; i < media.units; i++) await addDaily(uid, 'wahab_media', u.timezone); // pictures and pages, after a good answer
     await recordAiCost(uid, u.timezone, totalInr);
-    if (key && !dec.live && !liveMissed) await cachePut(key, reply);
+    if (key && !dec.live && !liveMissed) await cachePut(key, speak ? `${reply}\n${aiRouter.HINDI_MARK}\n${speak}` : reply);
 
     // Extras for the app: boxes to draw on the photo (named only for people on the consent list), a button to add a person when
     // nobody matched, and an Open camera button for a person named in the question who has a camera sighting.
@@ -424,7 +437,7 @@ module.exports = function register(app, core) {
     const faceMarks = faceCheck && faceCheck.marks.some(m => m.faces.length) ? faceCheck.marks : null;
     const actions = faceCheck && faceCheck.matched === 0 ? ['add_person'] : [];
     res.json({
-      success: true, reply, categories: cats.map(c => ({ id: c.id, name: c.name })), footfallSamples: data ? data.footfallSamples : null,
+      success: true, reply, ...(speak ? { speak } : {}), categories: cats.map(c => ({ id: c.id, name: c.name })), footfallSamples: data ? data.footfallSamples : null,
       ...(faceMarks ? { faceMarks } : {}), ...(actions.length ? { actions } : {}), ...(openCameras.length ? { openCameras } : {})
     });
   }

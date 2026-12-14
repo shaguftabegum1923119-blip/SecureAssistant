@@ -416,15 +416,34 @@ module.exports = function register(app, core) {
       const fq = await takeDaily(uid, 'free_frame', envInt('FREE_FRAMES_DAILY', 100), u.timezone);
       if (!fq.allowed) throw httpError(429, 'Free people counting limit for today reached. It resets at midnight in your timezone, or start a plan.');
     }
-    const r = await app.locals.callPythonAI(req.file.buffer, req.file.originalname || 'frame.jpg', uid, 1);
+    const out = await analyzeFrame(uid, u, { cameraId: req.body.cameraId, buffer: req.file.buffer, fileName: req.file.originalname });
+    res.json({ success: true, ...out, stored: 'counts only - image not saved' });
+  }));
+
+  // Which picture alerts are on for this customer right now (13 Dec 2026). The DVR bridge sends pictures only then.
+  function alertToolsNow(u, now = Date.now()) {
+    const st = (u && u.alertSettings) || {};
+    return {
+      intrusion: !!st.intrusionEnabled && inClosedHours(localParts(now, u.timezone).hour, st.closedFromHour, st.closedToHour),
+      crowd: !!st.crowdEnabled && st.crowdLimit > 0
+    };
+  }
+  app.locals.alertToolsNow = alertToolsNow;
+
+  // One picture: people and vehicle counts, then the Intrusion and Crowd alerts. Used by the phone route above and
+  // by the DVR bridge route (routes-dvr.js), so both follow the same rules. The picture is never saved.
+  // label: the camera name for the alert text (default "camera <id>").
+  async function analyzeFrame(uid, u, { cameraId, label, buffer, fileName }) {
+    const r = await app.locals.callPythonAI(buffer, fileName || 'frame.jpg', uid, 1);
     if (r.error) throw httpError(502, r.message);
     const dets = r.detections || [];
     const personCount = dets.filter(d => d.label === 'person').length;
     const vehicleCount = dets.filter(d => VEHICLE_LABELS.includes(d.label)).length;
     const surePeople = dets.filter(d => d.label === 'person' && !(Number(d.confidence) < ALERT_MIN_CONF)).length;
     const now = Date.now();
-    await db.collection('footfall').add({ uid, cameraId: req.body.cameraId || null, personCount, vehicleCount, created: now });
-    const st = u.alertSettings || {}, last = u.alertLast || {}, pend = u.alertPending || {}, key = camKeyOf(req.body.cameraId), camName = req.body.cameraId ? `camera ${req.body.cameraId}` : 'your camera';
+    await db.collection('footfall').add({ uid, cameraId: cameraId || null, personCount, vehicleCount, created: now });
+    const st = u.alertSettings || {}, last = u.alertLast || {}, pend = u.alertPending || {}, key = camKeyOf(cameraId);
+    const camName = label ? String(label).slice(0, 80) : (cameraId ? `camera ${cameraId}` : 'your camera');
     const triggered = [], stamps = {}, pending = {};
     // True when this is the 2nd picture within the confirm time; the 1st picture only notes the time.
     const confirmed = name => {
@@ -433,17 +452,18 @@ module.exports = function register(app, core) {
       return now - before <= ALERT_CONFIRM_MS;
     };
     if (st.intrusionEnabled && surePeople > 0 && inClosedHours(localParts(now, u.timezone).hour, st.closedFromHour, st.closedToHour) && now - (last['intrusion_' + key] || 0) > 10 * 60 * 1000 && confirmed('intrusion')) {
-      triggered.push(await createAlert(uid, u, { cameraId: req.body.cameraId, alertType: 'Intrusion', message: `A person was detected on ${camName} during closed hours.` }));
+      triggered.push(await createAlert(uid, u, { cameraId, alertType: 'Intrusion', message: `A person was detected on ${camName} during closed hours.` }));
       stamps['intrusion_' + key] = now;
     }
     if (st.crowdEnabled && st.crowdLimit > 0 && surePeople >= st.crowdLimit && now - (last['crowd_' + key] || 0) > 15 * 60 * 1000 && confirmed('crowd')) {
-      triggered.push(await createAlert(uid, u, { cameraId: req.body.cameraId, alertType: 'Crowd', message: `${surePeople} people detected on ${camName} (limit ${st.crowdLimit}).` }));
+      triggered.push(await createAlert(uid, u, { cameraId, alertType: 'Crowd', message: `${surePeople} people detected on ${camName} (limit ${st.crowdLimit}).` }));
       stamps['crowd_' + key] = now;
     }
     const upd = { ...(Object.keys(stamps).length ? { alertLast: stamps } : {}), ...(Object.keys(pending).length ? { alertPending: pending } : {}) };
     if (Object.keys(upd).length) await db.collection('users').doc(uid).set(upd, { merge: true });
-    res.json({ success: true, personCount, vehicleCount, alertsCreated: triggered.map(a => a.alertType), stored: 'counts only - image not saved' });
-  }));
+    return { personCount, vehicleCount, alertsCreated: triggered.map(a => a.alertType) };
+  }
+  app.locals.analyzeFrame = analyzeFrame;
 
   app.post('/api/camera/heartbeat', auth, wrap(async (req, res) => {
     const b = req.body || {};

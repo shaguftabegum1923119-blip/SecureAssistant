@@ -5,7 +5,7 @@
 module.exports = function register(app, core) {
   const {
     ANTHROPIC_API_KEY, BETA_TOOL_NAMES, COMING_SOON_NAMES, LIVE_TOOL_NAMES, STORAGE_PLANS,
-    addDaily, aiGuard, aiLedger, aiRules, aiSpentToday, auth, calcRate, chatCrypto, db, envInt, fetch, getPrice, getTime, globalAiSpentToday, httpError,
+    addDaily, aiGuard, aiLedger, aiRouter, aiRules, aiSpentToday, auth, calcRate, chatCrypto, db, envInt, fetch, getPrice, getTime, globalAiSpentToday, httpError,
     limitOf, notifyOwner, peekDaily, planActive, recordAiCost, userLimiter, wrap
   } = core;
   const { estimateCostUsd } = require('./aiPricing');
@@ -51,6 +51,9 @@ module.exports = function register(app, core) {
     const message = clip(req.body.message, 1500);
     if (!message) throw httpError(400, 'message required');
     const u = (await db.collection('users').doc(uid).get()).data() || {};
+    // The language the app shows now. Roman Hindi: the answer in English letters plus a Devanagari copy for Listen.
+    const appLang = aiRouter.appLanguage(req.body.language, u.language);
+    const romanHindi = aiRouter.isRomanHindi(appLang);
     // A customer with a plan has no message limit: the AI cost allowance (pool) below is the limit. A customer without a
     // plan keeps the small daily message limit and the small daily rupee cap.
     const paying = planActive(u);
@@ -87,7 +90,8 @@ module.exports = function register(app, core) {
       "NEVER start with Namaste, Hello, Hi, Hey, Bhagwan, Pranam or any greeting. Start directly with the answer in the customer's language.",
       // 12 Dec 2026: Support is its own assistant. Abdul Wahab is a separate advisor page in the app (owner's order).
       'You are the Support assistant of the Secure Assistant app (a CCTV camera monitoring app for shops, factories, offices, homes and roads). You are NOT Abdul Wahab. Be polite, short and practical. Explain how to use the app with the exact page and button names from the APP GUIDE.',
-      `Auto-detect the customer's language from their message (saved code: ${u.language || 'en'}) and reply in it, in the same script they use.`,
+      `Auto-detect the customer's language from their message (app language code: ${appLang}) and reply in it, in the same script they use.`,
+      ...(romanHindi ? [aiRouter.ROMAN_HINDI_RULE] : []),
       ...SUPPORT_APP_GUIDE,
       `Prices: Rs ${calcRate(1)} per camera for 1-2 cameras, Rs ${calcRate(3)} for 3-5, Rs ${calcRate(6)} for 6-9, Rs ${calcRate(10)} for 10 or more, per month. Adding a camera never lowers the total (for example 5 cameras cost Rs ${getPrice(5).monthly} and 9 cameras Rs ${getPrice(9).monthly} a month). Yearly = 11 months price. Free storage 5 GB, given once for each verified phone number. Extra storage packs (30 days, GB: Rs): ${JSON.stringify(STORAGE_PLANS)}.`,
       'PAYMENTS: inside the app, plans and storage packs are paid only through Google Play. If the plan or storage page says "Coming soon" or "Payments in the app open soon", payments are not open yet: say so calmly and ask them to check again later. Never give or mention a website, a web payment link, Razorpay or a UPI ID, and never ask the customer to pay outside the app or to send money in chat. Never ask for card, bank, UPI or OTP details.',
@@ -116,16 +120,25 @@ module.exports = function register(app, core) {
     const tier = EXPERT_RE.test(message) ? 'deep' : aiRules.classify(message, false);
     const plan = aiRules.routePlan(tier, false, providers.geminiReady());
     let ans;
-    try { ans = await aiRules.runPlan(plan, providers.callStep({ system, history: hist, content: message, text: message, maxTokens: 500 })); } // was 800
+    // Roman Hindi writes the answer twice (English letters, then Devanagari), so it may use more output tokens.
+    try { ans = await aiRules.runPlan(plan, providers.callStep({ system, history: hist, content: message, text: message, maxTokens: romanHindi ? 1500 : 500 })); } // was 800
     catch (e) {
       console.error('Support: every AI provider failed:', (e.failed || []).map(f => `${f.provider}:${f.code}`).join(', '));
       throw httpError(502, 'Support is busy, please try again'); // not counted, nothing charged
     }
-    const reply = ans.truncated ? aiGuard.trimToSentence(ans.text) : ans.text;
+    let reply = ans.text, speak = null; // speak: Roman Hindi only, the Devanagari copy for Listen
+    if (romanHindi) ({ text: reply, speak } = aiRouter.splitRomanHindi(reply));
+    if (ans.truncated) { // never stop in the middle of a sentence
+      reply = aiGuard.trimToSentence(reply);
+      if (speak) speak = aiGuard.trimToSentence(speak);
+    }
 
     const wt = getTime(u.timezone);
     await db.collection('support_chats').add({ uid, role: 'user', message: chatCrypto.seal(message, uid), created: wt.ts, createdAtExact: wt.utcExact });
-    await db.collection('support_chats').add({ uid, role: 'assistant', message: chatCrypto.seal(reply, uid), created: wt.ts + 1, createdAtExact: wt.utcExact, model: ans.kind, provider: ans.provider });
+    await db.collection('support_chats').add({
+      uid, role: 'assistant', message: chatCrypto.seal(reply, uid), ...(speak ? { speak: chatCrypto.seal(speak, uid) } : {}),
+      created: wt.ts + 1, createdAtExact: wt.utcExact, model: ans.kind, provider: ans.provider
+    });
     await addDaily(uid, 'support', u.timezone);
     // The same token-cost ledger as the assistant chat (no question text), so support and chat share one allowance.
     const costUsd = estimateCostUsd(ans.kind, ans.usage.inputTokens, ans.usage.outputTokens, 0, 0);
@@ -134,7 +147,7 @@ module.exports = function register(app, core) {
       inputTokens: ans.usage.inputTokens, outputTokens: ans.usage.outputTokens, searchCount: 0, costUsd, reason: 'support', escalated: ans.kind === 'sonnet', countsAsQuestion: true
     });
     await recordAiCost(uid, u.timezone, ans.costInr);
-    res.json({ success: true, reply, canRequestApproval: true });
+    res.json({ success: true, reply, ...(speak ? { speak } : {}), canRequestApproval: true });
   }));
 
   app.post('/api/support/ticket', auth, userLimiter(10), wrap(async (req, res) => {

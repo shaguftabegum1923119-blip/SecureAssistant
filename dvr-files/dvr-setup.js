@@ -46,8 +46,10 @@ async function call(method, urlPath, token, body) {
 }
 
 const BRANDS = {
-  '1': { name: 'Hikvision style', path: ch => '/Streaming/Channels/' + ch + '01' },
-  '2': { name: 'CP Plus or Dahua style', path: ch => '/cam/realmonitor?channel=' + ch + '&subtype=0' }
+  // snap: the DVR's own still-picture address for the picture alerts (bridge version 2). TO CHECK on the real DVR test;
+  // "node dvr-bridge.js --picture" says if it works.
+  '1': { name: 'Hikvision style', path: ch => '/Streaming/Channels/' + ch + '01', snap: ch => '/ISAPI/Streaming/channels/' + ch + '01/picture' },
+  '2': { name: 'CP Plus or Dahua style', path: ch => '/cam/realmonitor?channel=' + ch + '&subtype=0', snap: ch => '/cgi-bin/snapshot.cgi?channel=' + ch }
 };
 
 (async () => {
@@ -101,7 +103,7 @@ const BRANDS = {
       console.log('  ' + name + ': created');
     }
     cameraIds.push(id);
-    cameraRows.push({ cameraId: id, rtspPath: brand.path(ch) });
+    cameraRows.push({ cameraId: id, rtspPath: brand.path(ch), snapshotPath: brand.snap(ch) });
   }
 
   console.log('\nCreating the bridge on the server...');

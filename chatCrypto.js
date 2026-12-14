@@ -28,8 +28,11 @@ function makeChatCrypto(secret) {
       return '[This message could not be read]';
     }
   }
-  // Returns a copy of a chat document with its message opened.
-  const openDoc = (doc, uid) => (doc && isSealed(doc.message) ? { ...doc, message: open(doc.message, uid) } : doc);
+  // Returns a copy of a chat document with its message opened (and its Devanagari reading text, for Roman Hindi).
+  const openDoc = (doc, uid) => {
+    const out = doc && isSealed(doc.message) ? { ...doc, message: open(doc.message, uid) } : doc;
+    return out && isSealed(out.speak) ? { ...out, speak: open(out.speak, uid) } : out;
+  };
 
   // Moves old plain-text messages to encrypted ones. dryRun (the default) only counts. Safe to run again: sealed
   // messages are skipped. collections = names to migrate.

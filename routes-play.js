@@ -15,6 +15,15 @@ module.exports = function register(app, core) {
   const playApi = play.createPlayApi({ fetchFn: (...a) => globalThis.fetch(...a), env: process.env });
 
   // ---------------------------------------------------------------------------------------------
+  // GET /api/play/products (13 Dec 2026): the Play products the app may sell (playVerify.js catalog, the same list
+  // /api/play/verify accepts). The app keeps its own copy only for when the server cannot be reached.
+  // Public: no login and nothing private in it; the general rate limit of index.js applies.
+  app.get('/api/play/products', (req, res) => {
+    res.set('Cache-Control', 'public, max-age=3600');
+    res.json({ success: true, ...play.catalog() });
+  });
+
+  // ---------------------------------------------------------------------------------------------
   // POST /api/play/verify  { productId, purchaseToken }   (owner-approved 5 Dec 2026, copy only)
   // The app sends a Play purchase; the server asks Google, then turns the plan or the pack on.
   // - Login required; rate limited; product id must be one of the 44 Play products; token checked.

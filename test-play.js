@@ -72,6 +72,28 @@ test('login is required; bad product ids and tokens are refused', async () => {
   assert.equal(google.calls.length, 0, 'nothing was sent to Google');
 });
 
+test('product list (13 Dec): GET /api/play/products needs no login and is exactly what /api/play/verify accepts', async () => {
+  const r = await call('GET', '/api/play/products');
+  assert.equal(r.status, 200);
+  assert.equal(r.body.maxCameras, 20);
+  assert.deepEqual(r.body.packs.map(p => [p.id, p.gb, p.days, p.rupees]),
+    [['storage_10gb_30d', 10, 30, 39], ['storage_50gb_30d', 50, 30, 189], ['storage_100gb_30d', 100, 30, 379], ['storage_500gb_30d', 500, 30, 1899]]);
+  const ids = [];
+  for (let n = 1; n <= r.body.maxCameras; n++) ids.push(`cameras_${n}_monthly`, `cameras_${n}_yearly`);
+  ids.push(...r.body.packs.map(p => p.id));
+  assert.equal(new Set(ids).size, 44);
+  for (const id of ids) assert.ok(play.parseProduct(id), id);
+  for (const bad of ['cameras_21_monthly', 'cameras_0_monthly', 'cameras_03_monthly', 'storage_20gb_30d', 'storage_10gb_7d']) assert.equal(play.parseProduct(bad), null, bad);
+  // The same 44 ids as the app's built-in list (docs/PLAY_PRODUCTS_LIST.md), when the app folder is next to this one.
+  const doc = require('path').join(__dirname, '..', 'docs', 'PLAY_PRODUCTS_LIST.md');
+  const fs = require('fs');
+  if (fs.existsSync(doc)) {
+    const listed = [...fs.readFileSync(doc, 'utf8').matchAll(/^\|\s*\d+\s*\|\s*([a-z0-9_]+)\s*\|/gm)].map(m => m[1]);
+    assert.deepEqual(new Set(listed), new Set(ids));
+  }
+  assert.equal(google.calls.length, 0, 'nothing was sent to Google');
+});
+
 test('the account must have a verified phone number', async () => {
   await db.collection('users').doc('A').set({ phoneVerified: false }, { merge: true });
   const r = await verify('A', 'cameras_1_monthly', TOKEN_A);

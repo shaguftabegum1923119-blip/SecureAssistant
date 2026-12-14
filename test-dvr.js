@@ -23,14 +23,23 @@ const owner = { authorization: 'Bearer tok-shop1' };
 function startServer(port = 0) {
   const sent = [];
   const srv = http.createServer((req, res) => {
-    let raw = '';
-    req.on('data', d => { raw += d; });
+    const chunks = [];
+    req.on('data', d => { chunks.push(d); });
     req.on('end', async () => {
+      const bytes = Buffer.concat(chunks), raw = bytes.toString('latin1');
       sent.push({ path: req.url, raw, headers: req.headers });
-      let body = {};
-      try { body = raw ? JSON.parse(raw) : {}; } catch (e) { body = {}; }
+      let body = {}, file;
       try {
-        const r = await app.request(req.method, req.url, { headers: req.headers, body, ip: '127.0.0.1' });
+        if (/^multipart\/form-data/.test(req.headers['content-type'] || '')) {
+          // A picture from the bridge: read the form like multer would (fields in body, the file in req.file).
+          const form = await new Request('http://local/', { method: 'POST', body: bytes, headers: { 'content-type': req.headers['content-type'] } }).formData();
+          const f = form.get('frame');
+          body = { cameraId: form.get('cameraId') };
+          if (f) { const buffer = Buffer.from(await f.arrayBuffer()); file = { buffer, size: buffer.length, mimetype: f.type, originalname: f.name }; }
+        } else body = raw ? JSON.parse(raw) : {};
+      } catch (e) { body = {}; }
+      try {
+        const r = await app.request(req.method, req.url, { headers: req.headers, body, file, ip: '127.0.0.1' });
         res.writeHead(r.status, { 'content-type': 'application/json' });
         res.end(JSON.stringify(r.body));
       } catch (e) { res.writeHead(500); res.end('{}'); }
@@ -44,12 +53,12 @@ function freePort() {
 }
 
 // Runs "node dvr-bridge.js <config> --once" with a temporary settings file (deleted afterwards).
-function runBridge(config) {
+function runBridge(config, flags = ['--once']) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-bridge-test-'));
   const file = path.join(dir, 'bridge-config.json');
   fs.writeFileSync(file, JSON.stringify(config));
   return new Promise(resolve => {
-    execFile(process.execPath, [path.join(__dirname, 'dvr-bridge.js'), file, '--once'], { timeout: 30000 }, (err, stdout, stderr) => {
+    execFile(process.execPath, [path.join(__dirname, 'dvr-bridge.js'), file, ...flags], { timeout: 30000 }, (err, stdout, stderr) => {
       fs.rmSync(dir, { recursive: true, force: true });
       resolve({ code: err ? err.code : 0, out: String(stdout) + String(stderr) });
     });
@@ -254,4 +263,172 @@ test('too many heartbeats: the server answers 429 and the bridge says to slow do
     const r = await runBridge({ server: server.url, token: bridge.token, dvrHost: '127.0.0.1', rtspPort: dvr.port, cameras: camsFor(1) });
     assert.match(r.out, /too many heartbeats/);
   } finally { await dvr.close(); await server.close(); }
+});
+
+// ---------- Picture alerts through the bridge (13 Dec 2026, docs/IPCAM_DVR_ALERTS_DESIGN.md) ----------
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('test-picture-bytes'), Buffer.from([0xff, 0xd9])]);
+// A pretend camera picture address with a Digest login (made-up test login). It offers Digest and Basic in one header.
+function startSnapshotCam({ user = 'viewer', pass = 'test-only-pass', realm = 'mockcam' } = {}) {
+  const cr = require('crypto');
+  const md5 = s => cr.createHash('md5').update(s).digest('hex');
+  const nonce = cr.randomBytes(8).toString('hex');
+  const seen = [];
+  const srv = http.createServer((req, res) => {
+    const a = req.headers.authorization || '';
+    const p = {};
+    for (const x of a.matchAll(/(\w+)="?([^",]*)"?/g)) p[x[1].toLowerCase()] = x[2];
+    const ha1 = md5(`${user}:${realm}:${pass}`), ha2 = md5(`GET:${p.uri}`);
+    const want = p.qop ? md5(`${ha1}:${nonce}:${p.nc}:${p.cnonce}:${p.qop}:${ha2}`) : md5(`${ha1}:${nonce}:${ha2}`);
+    seen.push({ path: req.url, auth: a ? a.split(' ')[0] : null });
+    if (req.url !== '/snap/1') { res.writeHead(404); return res.end(); }
+    if (!/^Digest /.test(a) || p.username !== user || p.uri !== req.url || p.response !== want) {
+      res.writeHead(401, { 'www-authenticate': `Digest realm="${realm}", qop="auth", nonce="${nonce}", Basic realm="${realm}"` });
+      return res.end();
+    }
+    res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': JPEG.length });
+    res.end(JPEG);
+  });
+  return new Promise(r => srv.listen(0, '127.0.0.1', () => r({ port: srv.address().port, seen, user, pass, close: () => new Promise(c => srv.close(c)) })));
+}
+// The AI service is replaced: every picture "shows" these detections. Returns the pictures it was given.
+async function withPython(detections, fn) {
+  const real = app.locals.callPythonAI, calls = [];
+  app.locals.callPythonAI = async buf => { calls.push(buf); return { detections }; };
+  try { return await fn(calls); } finally { app.locals.callPythonAI = real; }
+}
+const H = () => new Date().getUTCHours();
+const closedNow = () => ({ intrusionEnabled: true, closedFromHour: H(), closedToHour: (H() + 2) % 24 });
+const openNow = () => ({ intrusionEnabled: true, closedFromHour: (H() + 2) % 24, closedToHour: (H() + 3) % 24 });
+const setAlerts = st => db.collection('users').doc('shop1').set({ timezone: 'UTC', alertSettings: st }, { merge: true });
+const frame = (token, cameraId, buffer = JPEG) => app.request('POST', '/api/dvr/frame', {
+  headers: { 'x-bridge-token': token }, body: { cameraId }, file: { buffer, size: buffer.length, mimetype: 'image/jpeg', originalname: 'frame.jpg' }
+});
+const beat = token => app.request('POST', '/api/dvr/heartbeat', { headers: { 'x-bridge-token': token }, body: {} });
+const alertsOf = async uid => (await db.collection('alerts').where('userUid', '==', uid).get()).docs.map(d => d.data());
+const SURE = [{ label: 'person', confidence: 0.9 }];
+
+test('pictures (13 Dec): the heartbeat asks for pictures only while an alert is on; Intrusion only in closed hours; at most 8 channels', async () => {
+  const bridge = await setupShop(ids(10));
+  assert.deepEqual((await beat(bridge.token)).body.frames.cameras, [], 'no alert on: no pictures');
+  await setAlerts(openNow());
+  assert.deepEqual((await beat(bridge.token)).body.frames.cameras, [], 'Intrusion on, but the shop is open now');
+  await setAlerts(closedNow());
+  const f = (await beat(bridge.token)).body.frames;
+  assert.equal(f.everySec, 30);
+  assert.deepEqual(f.cameras.map(c => c.cameraId), ids(8), 'only the first 8 channels');
+  assert.deepEqual(f.cameras[0].tools, ['intrusion']);
+  await setAlerts({ ...openNow(), crowdEnabled: true, crowdLimit: 5 });
+  assert.deepEqual((await beat(bridge.token)).body.frames.cameras[0].tools, ['crowd']);
+});
+
+test('pictures: 2 sure pictures in closed hours make one Intrusion alert with the camera name; the picture is never stored', async () => {
+  const bridge = await setupShop(['c1']);
+  await db.collection('cameras').doc('c1').set({ name: 'Back door' }, { merge: true });
+  await setAlerts(closedNow());
+  const realNow = Date.now;
+  await withPython(SURE, async calls => {
+    try {
+      const t0 = realNow();
+      Date.now = () => t0;
+      const a = await frame(bridge.token, 'c1');
+      assert.equal(a.status, 200, JSON.stringify(a.body));
+      assert.deepEqual(a.body.alertsCreated, [], 'one picture is not enough');
+      Date.now = () => t0 + 20000;
+      const b = await frame(bridge.token, 'c1');
+      assert.deepEqual(b.body.alertsCreated, ['Intrusion']);
+      assert.equal(calls.length, 2);
+      assert.ok(calls[0].equals(JPEG), 'the AI service got the picture as sent');
+    } finally { Date.now = realNow; }
+  });
+  const alerts = await alertsOf('shop1');
+  assert.equal(alerts.length, 1);
+  assert.match(alerts[0].message, /Back door during closed hours/);
+  assert.equal(fakes.files.size, 0, 'no file was written');
+  const counts = (await db.collection('footfall').where('uid', '==', 'shop1').get()).docs.map(d => d.data());
+  assert.equal(counts.length, 2);
+  assert.equal(counts[0].cameraId, 'c1');
+});
+
+test('pictures: refused without a good token, without a plan, for a camera that is not on the bridge or not the shop\'s', async () => {
+  const bridge = await setupShop(['c1']);
+  await setAlerts(closedNow());
+  await db.collection('cameras').doc('other1').set({ uid: 'someone-else', name: 'x', created: 1 });
+  await withPython(SURE, async calls => {
+    assert.equal((await frame('dvr_' + '0'.repeat(48), 'c1')).status, 401);
+    assert.equal((await app.request('POST', '/api/dvr/frame', { body: { cameraId: 'c1' } })).status, 401);
+    assert.equal((await frame(bridge.token, 'c9')).status, 403, 'not on the bridge');
+    // even if another shop's camera id were on the list, it is refused
+    const b = (await db.collection('dvr_bridges').get()).docs[0];
+    await b.ref.update({ cameraIds: ['c1', 'other1'] });
+    assert.equal((await frame(bridge.token, 'other1')).status, 403);
+    assert.equal((await app.request('POST', '/api/dvr/frame', { headers: { 'x-bridge-token': bridge.token }, body: { cameraId: 'c1' } })).status, 400, 'no picture');
+    await db.collection('users').doc('shop1').set({ planExpiry: Date.now() - DAY }, { merge: true });
+    assert.equal((await frame(bridge.token, 'c1')).status, 403, 'plan ended');
+    assert.equal(calls.length, 0, 'the AI service was never called');
+  });
+});
+
+test('pictures: no alert on -> skipped without the AI; too fast for one camera -> 429 without the AI', async () => {
+  const bridge = await setupShop(['c1', 'c2']);
+  await withPython([], async calls => {
+    const s = await frame(bridge.token, 'c1');
+    assert.equal(s.status, 200);
+    assert.match(s.body.skipped, /No picture alert/);
+    assert.equal(calls.length, 0);
+    await setAlerts(closedNow());
+    assert.equal((await frame(bridge.token, 'c1')).status, 200);
+    const fast = await frame(bridge.token, 'c1');
+    assert.equal(fast.status, 429);
+    assert.equal((await frame(bridge.token, 'c2')).status, 200, 'each camera has its own gap');
+    assert.equal(calls.length, 2);
+  });
+});
+
+test('bridge v2: takes the picture with the Digest login, sends it only for listed channels, never sends the DVR login', async () => {
+  const bridge = await setupShop(['c1', 'c2']);
+  await setAlerts(closedNow());
+  const dvr = await startMockDvr({ channels: chans(2) });
+  const cam = await startSnapshotCam();
+  const server = await startServer();
+  try {
+    await withPython([], async calls => {
+      const r = await runBridge({
+        server: server.url, token: bridge.token, dvrHost: '127.0.0.1', rtspPort: dvr.port, httpPort: cam.port, username: cam.user, password: cam.pass,
+        cameras: [{ cameraId: 'c1', rtspPath: '/ch1', snapshotPath: '/snap/1' }, { cameraId: 'c2', rtspPath: '/ch2' }]
+      });
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /Pictures: 1 sent; no picture from: c2/);
+      assert.equal(calls.length, 1);
+      assert.ok(calls[0].equals(JPEG), 'the picture arrived unchanged');
+    });
+    assert.ok(cam.seen.some(s => s.auth === 'Digest'), 'the Digest login was used');
+    const frames = server.sent.filter(s => s.path === '/api/dvr/frame');
+    assert.equal(frames.length, 1);
+    for (const s of server.sent) assert.ok(!s.raw.includes(cam.pass), 'the DVR password never leaves the shop');
+  } finally { await dvr.close(); await cam.close(); await server.close(); }
+});
+
+test('bridge v2: no alert on -> no picture is taken or sent; --picture tests the cameras without sending', async () => {
+  const bridge = await setupShop(['c1']);
+  const dvr = await startMockDvr({ channels: chans(1) });
+  const cam = await startSnapshotCam();
+  const server = await startServer();
+  const cfg = {
+    server: server.url, token: bridge.token, dvrHost: '127.0.0.1', rtspPort: dvr.port, httpPort: cam.port, username: cam.user, password: cam.pass,
+    cameras: [{ cameraId: 'c1', rtspPath: '/ch1', snapshotPath: '/snap/1' }, { cameraId: 'c2', rtspPath: '/ch1', snapshotPath: '/snap/9' }, { cameraId: 'c3', rtspPath: '/ch1' }]
+  };
+  try {
+    const r = await runBridge(cfg);
+    assert.equal(r.code, 0, r.out);
+    assert.equal(server.sent.filter(s => s.path === '/api/dvr/frame').length, 0);
+    assert.equal(cam.seen.length, 0, 'no picture was taken');
+    const t = await runBridge({ ...cfg, cameras: [...cfg.cameras, { cameraId: 'c4', rtspPath: '/ch1', useFfmpeg: true }], ffmpegPath: path.join(os.tmpdir(), 'no-such-ffmpeg.exe') }, ['--picture']);
+    assert.equal(t.code, 0, t.out);
+    assert.match(t.out, /c1: picture ok \(1 KB\)/);
+    assert.match(t.out, /c2: no picture/);
+    assert.match(t.out, /c3: no picture way set/);
+    assert.match(t.out, /c4: no picture/, 'ffmpeg missing: a clear "no picture", no crash');
+    assert.ok(!t.out.includes(cam.pass), 'the password is never printed');
+    assert.equal(server.sent.filter(s => s.path === '/api/dvr/frame').length, 0, '--picture sends nothing');
+  } finally { await dvr.close(); await cam.close(); await server.close(); }
 });

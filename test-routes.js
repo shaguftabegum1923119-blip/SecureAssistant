@@ -1430,6 +1430,28 @@ test('notifications: the push is in the customer language, by alert code; unknow
   assert.equal(fakes.pushes.at(-1).notification.body, 'Your storage is full.');
 });
 
+// 14 Dec 2026 (owner said yes): config/push_text.json is rebuilt from all app translation files
+// (tools/lang/build_push_text.py). The match with the app files runs only next to the app folder.
+test('notifications: push words keep the English placeholders and match the app translation files', () => {
+  const ph = (s) => (String(s).match(/\{\w+\}/g) || []).sort().join(',');
+  for (const [lang, words] of Object.entries(PUSH)) {
+    for (const [key, text] of Object.entries(words)) {
+      assert.ok(PUSH.en[key] !== undefined, `${lang}.${key} has no English word`);
+      assert.equal(ph(text), ph(PUSH.en[key]), `${lang}.${key} placeholders`);
+    }
+  }
+  assert.ok(PUSH['hi-Latn'] && PUSH.de && PUSH.ja, 'Roman Hindi and the newer languages are in the file');
+  const langDir = path.join(__dirname, '..', 'assets', 'lang');
+  if (!fs.existsSync(langDir)) return; // live folder: the app is not next to it
+  for (const file of fs.readdirSync(langDir).filter((f) => f.endsWith('.json') && f !== 'en.json')) {
+    const lang = file.slice(0, -5);
+    const app = JSON.parse(fs.readFileSync(path.join(langDir, file), 'utf8'));
+    for (const key of Object.keys(PUSH.en)) {
+      if (app[key]) assert.equal((PUSH[lang] || {})[key], app[key], `${lang}.${key} is older than the app file: run tools/lang/build_push_text.py`);
+    }
+  }
+});
+
 test('notifications: a muted type is saved in the alert list but sends no push; Person Down can never be muted', async () => {
   const core = require('./core');
   await seedUser('A', paid);
@@ -2593,4 +2615,128 @@ test('better alerts: Person down ignores a "wide" person cut by the picture edge
       clock.t += 10000;
     }
   });
+});
+
+// 14 Dec 2026 (owner's design): with the app language Roman Hindi the reply is in English letters and a Devanagari
+// copy comes along for the app's Listen button. The copy is stored encrypted and comes back with the history.
+const RH_REPLY = `Aapka camera online hai.\n${require('./aiRouter').HINDI_MARK}\nआपका कैमरा ऑनलाइन है।`;
+
+test('Roman Hindi: Abdul Wahab replies in English letters with a Devanagari copy for Listen', async () => {
+  await seedUser('A', { ...paid, language: 'en' });
+  const seen = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen, haiku: RH_REPLY }), async () => {
+    const r = await wahab('A', { message: 'Mera camera kaisa hai?', language: 'hi-Latn' });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.reply, 'Aapka camera online hai.');
+    assert.equal(r.body.speak, 'आपका कैमरा ऑनलाइन है।');
+  });
+  const a = seen.find(s => s.role === 'answer');
+  assert.match(String(a.system), /APP LANGUAGE ROMAN HINDI/);
+  assert.match(String(a.system), /app language code: hi-Latn/);
+  const rows = (await db.collection('chats').get()).docs.map(d => d.data());
+  const bot = rows.find(x => x.role === 'assistant');
+  assert.ok(core.chatCrypto.isSealed(bot.speak), 'the Devanagari copy is stored encrypted');
+  assert.doesNotMatch(JSON.stringify(rows), /ऑनलाइन/);
+  const h = await call('GET', '/api/chat/history', { headers: tok('A') });
+  const hb = h.body.chats.find(c => c.role === 'assistant');
+  assert.equal(hb.message, 'Aapka camera online hai.');
+  assert.equal(hb.speak, 'आपका कैमरा ऑनलाइन है।');
+  // the same question in English: the normal output cap, a third of the Roman Hindi one
+  const seen2 = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen: seen2, haiku: 'Your camera is online.' }), async () => {
+    const r = await wahab('A', { message: 'Mera camera kaisa hai?', language: 'en' });
+    assert.equal(r.body.speak, undefined);
+  });
+  const b = seen2.find(s => s.role === 'answer');
+  assert.equal(a.maxTokens, 3 * b.maxTokens);
+  assert.doesNotMatch(String(b.system), /ROMAN HINDI/);
+});
+
+test('Roman Hindi: an older app without the language field uses the saved profile language', async () => {
+  await seedUser('A', { ...paid, language: 'hi-Latn' });
+  await withAi({ anthropic: 'test-only' }, aiFake({ haiku: RH_REPLY }), async () => {
+    const r = await wahab('A', { message: 'Aaj kitne log aaye?' });
+    assert.equal(r.body.reply, 'Aapka camera online hai.');
+    assert.equal(r.body.speak, 'आपका कैमरा ऑनलाइन है।');
+  });
+});
+
+test('Roman Hindi: Hindi in Devanagari and other languages get no copy and no Roman Hindi rule', async () => {
+  await seedUser('A', { ...paid, language: 'hi' });
+  const seen = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen, haiku: 'आपका कैमरा ऑनलाइन है।' }), async () => {
+    const r = await wahab('A', { message: 'मेरा कैमरा कैसा है?', language: 'hi' });
+    assert.equal(r.body.reply, 'आपका कैमरा ऑनलाइन है।');
+    assert.equal(r.body.speak, undefined);
+  });
+  assert.doesNotMatch(String(seen.find(s => s.role === 'answer').system), /ROMAN HINDI/);
+  const row = (await db.collection('chats').get()).docs.map(d => d.data()).find(x => x.role === 'assistant');
+  assert.equal(row.speak, undefined);
+});
+
+test('Roman Hindi: a cut-off answer ends at a full sentence in both parts', async () => {
+  await seedUser('A', paid);
+  const M = require('./aiRouter').HINDI_MARK;
+  await withAi({ anthropic: 'test-only' }, aiFake({ haiku: `Pehla vaakya. Doosra adh\n${M}\nपहला वाक्य। दूसरा अध`, stop: 'max_tokens' }), async () => {
+    const r = await wahab('A', { message: 'Dukaan ki suraksha kaise badhaaun?', language: 'hi-Latn' });
+    assert.equal(r.body.reply, 'Pehla vaakya.');
+    assert.equal(r.body.speak, 'पहला वाक्य।');
+  });
+});
+
+test('Roman Hindi: a cached answer keeps its Devanagari copy; another language never gets it', async () => {
+  await seedUser('A', paid); await seedUser('B', paid); await seedUser('C', paid);
+  const q = 'What can you do?';
+  await withAi({ anthropic: 'test-only' }, aiFake({ haiku: RH_REPLY }), async () => {
+    const first = await wahab('A', { message: q, language: 'hi-Latn' });
+    assert.notEqual(first.body.cached, true);
+  });
+  await withAi({ anthropic: 'test-only' }, async () => { throw new Error('must not call'); }, async () => {
+    const r = await wahab('B', { message: q, language: 'hi-Latn' });
+    assert.equal(r.body.cached, true);
+    assert.equal(r.body.reply, 'Aapka camera online hai.');
+    assert.equal(r.body.speak, 'आपका कैमरा ऑनलाइन है।');
+  });
+  const stored = (await db.collection('chats').get()).docs.map(d => d.data()).filter(x => x.uid === 'B' && x.role === 'assistant');
+  assert.equal(core.chatCrypto.openDoc(stored[0], 'B').speak, 'आपका कैमरा ऑनलाइन है।');
+  // (an earlier test may have put an English answer to the same question in the cache: either way never this one)
+  await withAi({ anthropic: 'test-only' }, aiFake({ haiku: 'I can help with your cameras.' }), async () => {
+    const r = await wahab('C', { message: q, language: 'en' });
+    assert.notEqual(r.body.reply, 'Aapka camera online hai.');
+    assert.equal(r.body.speak, undefined);
+  });
+});
+
+test('Roman Hindi: Support replies in English letters with a Devanagari copy for Listen', async () => {
+  await seedUser('P', paid);
+  const seen = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen, haiku: RH_REPLY }), async () => {
+    const r = await call('POST', '/api/support/chat', { headers: tok('P'), body: { message: 'payment fail ho gaya', language: 'hi-Latn' } });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.reply, 'Aapka camera online hai.');
+    assert.equal(r.body.speak, 'आपका कैमरा ऑनलाइन है।');
+  });
+  const a = seen.find(s => s.role === 'answer');
+  assert.match(String(a.system), /APP LANGUAGE ROMAN HINDI/);
+  assert.match(String(a.system), /You are NOT Abdul Wahab/);
+  assert.equal(a.maxTokens, 1500);
+  const row = (await db.collection('support_chats').get()).docs.map(d => d.data()).find(x => x.role === 'assistant');
+  assert.ok(core.chatCrypto.isSealed(row.speak));
+  assert.equal(core.chatCrypto.openDoc(row, 'P').speak, 'आपका कैमरा ऑनलाइन है।');
+  const seen2 = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen: seen2, haiku: 'help' }), async () => {
+    const r = await call('POST', '/api/support/chat', { headers: tok('P'), body: { message: 'payment failed', language: 'en' } });
+    assert.equal(r.body.reply, 'help');
+    assert.equal(r.body.speak, undefined);
+  });
+  assert.equal(seen2.find(s => s.role === 'answer').maxTokens, 500);
+});
+
+test('Roman Hindi: alert pushes are in English letters for a Roman Hindi customer', async () => {
+  await seedUser('A', paid);
+  await core.createAlert('A', { fcmTokens: ['t1'], timezone: 'UTC', language: 'hi-Latn' }, { alertType: 'Intrusion', message: 'English text from the server' });
+  const n = fakes.pushes.at(-1).notification;
+  assert.equal(n.title, 'Ghuspaith');
+  assert.equal(n.body, PUSH['hi-Latn'].alert_msg_intrusion);
+  assert.doesNotMatch(n.title + n.body, /[\u0900-\u097F]/);
 });

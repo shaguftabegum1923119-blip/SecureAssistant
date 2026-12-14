@@ -12,20 +12,29 @@ const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const API = 'https://androidpublisher.googleapis.com/androidpublisher/v3/applications';
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// The 44 products of docs/PLAY_BILLING_PLAN.md.
-const PLAN_RE = /^cameras_([1-9]|1[0-9]|20)_(monthly|yearly)$/;
-const PACK_RE = /^storage_(10|50|100|500)gb_30d$/;
+// The Play products (docs/PLAY_PRODUCTS_LIST.md: 40 plans + 4 packs). This is the one list: POST /api/play/verify
+// accepts only these, and the app loads the same list from GET /api/play/products (13 Dec 2026), so a new pack or more
+// cameras need a server update and the product in Play Console, not a new app.
+// Camera plans: cameras_<1..PLAY_MAX_CAMERAS>_<monthly|yearly>. Packs: one per size in staticData STORAGE_PLANS.
+const { STORAGE_PLANS } = require('./staticData');
+const PLAY_MAX_CAMERAS = 20;
+const PACK_DAYS = 30;
+const PLAY_PACKS = Object.keys(STORAGE_PLANS).map(Number).sort((a, b) => a - b)
+  .map(gb => ({ id: `storage_${gb}gb_${PACK_DAYS}d`, gb, days: PACK_DAYS, rupees: STORAGE_PLANS[gb] }));
+const PLAN_RE = /^cameras_([1-9]\d{0,2})_(monthly|yearly)$/;
 // Play purchase tokens are long strings of letters, digits, dots, dashes and underscores.
 const TOKEN_RE = /^[A-Za-z0-9._\-:]{10,4096}$/;
 
 function parseProduct(productId) {
   const id = String(productId || '');
   const p = PLAN_RE.exec(id);
-  if (p) return { kind: 'plan', id, count: Number(p[1]), billingType: p[2] };
-  const s = PACK_RE.exec(id);
-  if (s) return { kind: 'pack', id, gb: Number(s[1]) };
+  if (p && Number(p[1]) <= PLAY_MAX_CAMERAS) return { kind: 'plan', id, count: Number(p[1]), billingType: p[2] };
+  const s = PLAY_PACKS.find(x => x.id === id);
+  if (s) return { kind: 'pack', id, gb: s.gb };
   return null;
 }
+// What GET /api/play/products sends. rupees is the list price, shown only when Play shows no price of its own.
+const catalog = () => ({ maxCameras: PLAY_MAX_CAMERAS, packs: PLAY_PACKS.map(x => ({ ...x })) });
 const validToken = t => typeof t === 'string' && TOKEN_RE.test(t);
 // The purchase record id: a one-way code of the token (the token itself is kept only inside the record).
 const tokenKey = t => crypto.createHash('sha256').update('play:' + t).digest('hex');
@@ -145,6 +154,6 @@ function productDecision(p) {
 }
 
 module.exports = {
-  DAY_MS, PLAN_RE, PACK_RE, TOKEN_URL, SCOPE, API,
-  parseProduct, validToken, tokenKey, loadServiceAccount, signedJwt, createPlayApi, subscriptionDecision, productDecision, linkedToken
+  DAY_MS, PLAN_RE, PLAY_MAX_CAMERAS, TOKEN_URL, SCOPE, API,
+  parseProduct, catalog, validToken, tokenKey, loadServiceAccount, signedJwt, createPlayApi, subscriptionDecision, productDecision, linkedToken
 };

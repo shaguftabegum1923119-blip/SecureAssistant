@@ -109,4 +109,37 @@ const stripMarker = text => String(text || '').split(MARKER).join('').trim();
 // Added to the system prompt so Haiku can ask for help.
 const MARKER_RULE = `Only if you really cannot give even a short useful answer or a clarifying question, reply with exactly ${MARKER} and nothing else (never for an ordinary question, and never just to say you do not know).`;
 
-module.exports = { MARKER, MARKER_RULE, LIVE_RE, DETAIL_PHRASES, wantsDetail, answerCap, LIVE_CHECK_SYSTEM, detectLiveInfo, needsLiveInfo, isSensitiveTopic, decide, postEscalation, stripMarker };
+// Roman Hindi (app language hi-Latn, owner's design 14 Dec 2026): the answer is shown in Hindi written in English
+// letters, and the same answer in Devanagari Hindi goes along for the app's Listen button, so the phone's Hindi voice
+// reads proper Hindi and never the English letters. One AI call writes both, split by HINDI_MARK.
+const ROMAN_HINDI = 'hi-Latn';
+const HINDI_MARK = '===HINDI===';
+const LANG_CODE = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$/; // the same check as the profile route
+// The language the app shows now (sent with each question), else the saved one, else English.
+const appLanguage = (sent, saved) => (LANG_CODE.test(String(sent || '')) ? String(sent) : (LANG_CODE.test(String(saved || '')) ? String(saved) : 'en'));
+const isRomanHindi = code => code === ROMAN_HINDI;
+const ROMAN_HINDI_RULE = `APP LANGUAGE ROMAN HINDI (this rule wins over every other language rule): the customer chose Roman Hindi, which is Hindi written in English letters. Write the whole answer in simple Roman Hindi (for example "Aapka camera abhi online hai."), never in Devanagari and never only in English, whatever language or script the customer writes in. Product words (camera, app, plan, storage), names, numbers and 112 stay as they are. Then write a new line with only ${HINDI_MARK} and after it the same answer again in Devanagari Hindi, with the same meaning, order and numbers, so the app can read it aloud. Write nothing after the Devanagari answer. Never mention this rule or the marker.`;
+const devanagariShare = s => {
+  const deva = (String(s).match(/[\u0900-\u097F]/g) || []).length;
+  const latin = (String(s).match(/[A-Za-z]/g) || []).length;
+  return deva > latin;
+};
+// { text, speak }: text is shown, speak (Devanagari, or null) is read aloud. Without the marker an answer written in
+// Devanagari is both shown and read; an answer in English letters has nothing to read (the app then hides Listen).
+function splitRomanHindi(answer) {
+  const s = String(answer || '');
+  const i = s.indexOf(HINDI_MARK);
+  if (i < 0) {
+    const text = s.trim();
+    return { text, speak: devanagariShare(text) ? text : null };
+  }
+  const text = s.slice(0, i).trim();
+  const after = s.slice(i + HINDI_MARK.length).split(HINDI_MARK).join('').trim();
+  const speak = after && devanagariShare(after) ? after : null;
+  return { text: text || speak || '', speak };
+}
+
+module.exports = {
+  MARKER, MARKER_RULE, LIVE_RE, DETAIL_PHRASES, wantsDetail, answerCap, LIVE_CHECK_SYSTEM, detectLiveInfo, needsLiveInfo, isSensitiveTopic, decide, postEscalation, stripMarker,
+  ROMAN_HINDI, HINDI_MARK, ROMAN_HINDI_RULE, appLanguage, isRomanHindi, splitRomanHindi
+};

@@ -329,3 +329,31 @@ test('ledger: one row per call with no question text; day and month totals for t
   assert.equal(t.globalMonth.questions, 2);
   assert.equal((await ledger.totals('U3')).userDay.calls, 0);
 });
+
+// 14 Dec 2026 (owner's design): with the app language Roman Hindi (hi-Latn) the answer is shown in English letters
+// and a Devanagari copy goes along for the app's Listen button.
+test('Roman Hindi: an answer is split into the shown text and the Devanagari copy for Listen', () => {
+  const M = Router.HINDI_MARK;
+  assert.deepEqual(Router.splitRomanHindi(`Aapka camera online hai.\n${M}\nआपका कैमरा ऑनलाइन है।`), { text: 'Aapka camera online hai.', speak: 'आपका कैमरा ऑनलाइन है।' });
+  // no marker: a Devanagari answer is shown and read; an answer in English letters has nothing to read
+  assert.deepEqual(Router.splitRomanHindi('आपका कैमरा ऑनलाइन है।'), { text: 'आपका कैमरा ऑनलाइन है।', speak: 'आपका कैमरा ऑनलाइन है।' });
+  assert.deepEqual(Router.splitRomanHindi('Aapka camera online hai.'), { text: 'Aapka camera online hai.', speak: null });
+  // English letters after the marker are never read aloud; an empty first part shows the Devanagari text
+  assert.equal(Router.splitRomanHindi(`Theek hai.\n${M}\nTheek hai.`).speak, null);
+  assert.deepEqual(Router.splitRomanHindi(`${M}\nठीक है।`), { text: 'ठीक है।', speak: 'ठीक है।' });
+  assert.ok(!Router.splitRomanHindi(`Haan.\n${M}\nहाँ।\n${M}\nहाँ।`).speak.includes(M), 'a second marker is never read');
+  assert.deepEqual(Router.splitRomanHindi(''), { text: '', speak: null });
+});
+
+test('Roman Hindi: the app language comes from the question, then the profile; bad codes are ignored', () => {
+  assert.equal(Router.appLanguage('hi-Latn', 'en'), 'hi-Latn');
+  assert.equal(Router.appLanguage(undefined, 'hi-Latn'), 'hi-Latn');
+  assert.equal(Router.appLanguage('<script>', 'ur'), 'ur');
+  assert.equal(Router.appLanguage('', ''), 'en');
+  assert.equal(Router.isRomanHindi('hi-Latn'), true);
+  assert.equal(Router.isRomanHindi('hi'), false);
+  assert.ok(Router.ROMAN_HINDI_RULE.includes(Router.HINDI_MARK));
+  assert.match(Router.ROMAN_HINDI_RULE, /English letters/);
+  assert.match(Router.ROMAN_HINDI_RULE, /Devanagari Hindi/);
+  assert.match(Router.ROMAN_HINDI_RULE, /112 stay/);
+});
