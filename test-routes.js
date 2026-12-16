@@ -1266,7 +1266,9 @@ test('catalog: 13 categories, 8 or more sub-categories each, badges come from th
   assert.equal(byId(2), 'beta'); // Education needs the crowd and bag tools, which are beta
   // Owner's rule (10 Dec 2026): every camera-based detection is beta; photo matching and selfie attendance are live.
   for (const id of [4, 5, 6, 10, 11]) assert.equal(AI_TOOLS.find(t => t.id === id).status, 'beta', `tool ${id} must stay beta`);
-  for (const id of [1, 22]) assert.equal(AI_TOOLS.find(t => t.id === id).status, 'live', `tool ${id} must be live`);
+  for (const id of [1, 17, 22]) assert.equal(AI_TOOLS.find(t => t.id === id).status, 'live', `tool ${id} must be live`);
+  // 17 Dec 2026: counting tools stay beta until the real DVR test passes (the app sends no camera pictures).
+  for (const id of [3, 9]) assert.equal(AI_TOOLS.find(t => t.id === id).status, 'beta', `tool ${id} must be beta until the DVR test passes`);
   const { LIVE_TOOL_NAMES, BETA_TOOL_NAMES } = require('./staticData');
   for (const n of ['Loitering Detection', 'Crowd Detection', 'Unattended Baggage Detection', 'Intrusion Detection']) {
     assert.ok(BETA_TOOL_NAMES.includes(n) && !LIVE_TOOL_NAMES.includes(n), `${n} is listed as beta only`);
@@ -2739,4 +2741,62 @@ test('Roman Hindi: alert pushes are in English letters for a Roman Hindi custome
   assert.equal(n.title, 'Ghuspaith');
   assert.equal(n.body, PUSH['hi-Latn'].alert_msg_intrusion);
   assert.doesNotMatch(n.title + n.body, /[\u0900-\u097F]/);
+});
+
+// 15 Dec 2026 (week queue item 11): for every language the app has, Abdul Wahab and Support must tell the AI the
+// language the customer chose (the language sent with the question, else the saved one) and never mix it up.
+test('Wahab and Support follow the chosen app language for every language', async () => {
+  const codes = Object.keys(PUSH).filter(c => c !== 'hi-Latn' && /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(c));
+  assert.ok(codes.length >= 100, 'all app languages are covered: ' + codes.length);
+  const bad = [];
+  for (const code of codes) {
+    const uid = 'L' + code; // a new customer for each language, so the rate limits do not interfere
+    await seedUser(uid, { ...paid, language: 'en' });
+    const seen = [];
+    await withAi({ anthropic: 'test-only' }, aiFake({ seen, haiku: 'ok ' + code }), async () => {
+      // sent language wins over the saved one
+      const w = await wahab(uid, { message: 'How is my camera ' + code + '?', language: code });
+      const s = await call('POST', '/api/support/chat', { headers: tok(uid), body: { message: 'help me ' + code, language: code } });
+      if (w.status !== 200 || s.status !== 200) bad.push(code + ': status ' + w.status + '/' + s.status);
+    });
+    const answers = seen.filter(x => x.role === 'answer');
+    for (const a of answers) if (!String(a.system).includes('app language code: ' + code)) bad.push(code + ': prompt lacks the code');
+    if (answers.length < 2) bad.push(code + ': expected 2 answers, got ' + answers.length);
+  }
+  assert.deepEqual(bad, []);
+  // no language sent: the saved one is used
+  await seedUser('M', { ...paid, language: 'ur' });
+  const seen = [];
+  await withAi({ anthropic: 'test-only' }, aiFake({ seen, haiku: 'ok' }), async () => {
+    await wahab('M', { message: 'Is my storage full today?' });
+    await call('POST', '/api/support/chat', { headers: tok('M'), body: { message: 'How do I add a camera?' } });
+  });
+  const a = seen.filter(x => x.role === 'answer');
+  assert.equal(a.length, 2);
+  for (const x of a) assert.match(String(x.system), /app language code: ur/);
+});
+
+// 17 Dec 2026 (week queue, tools audit): Camera Placement Advisor is live. It is a normal photo question to Abdul Wahab:
+// the photo goes to Claude (never Gemini) and the prompt names the tool as one that works today. The counting tools
+// (3 and 9) are only "partly working" in what Wahab and Support are told.
+test('tool 17 Placement Advisor is live through a Wahab photo question; counting tools 3 and 9 are beta', async () => {
+  const { LIVE_TOOL_NAMES, BETA_TOOL_NAMES, AI_TOOLS } = require('./staticData');
+  assert.ok(LIVE_TOOL_NAMES.includes('Camera Placement Advisor') && !BETA_TOOL_NAMES.includes('Camera Placement Advisor'));
+  for (const id of [3, 9]) {
+    const n = AI_TOOLS.find(t => t.id === id).name;
+    assert.ok(BETA_TOOL_NAMES.includes(n) && !LIVE_TOOL_NAMES.includes(n), n + ' is beta only');
+  }
+  assert.equal((await call('GET', '/api/ai-tools')).body.find(t => t.id === 17).status, 'live');
+  await seedUser('A', paid);
+  const seen = [];
+  let r;
+  await withEmbed(() => withAi({ anthropic: 'test-only', gemini: 'test-only' }, aiFake({ seen, haiku: 'Mount it about 2.5 m high, angled slightly down.' }), async () => {
+    r = await wahab('A', { message: 'Where should I put my camera? What angle and height are best for this spot?' }, { files: [img()] });
+  }), []);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.match(r.body.reply, /2\.5 m/);
+  assert.ok(seen.every(s => s.provider !== 'gemini'), 'a photo never goes to Gemini');
+  const a = seen.find(s => s.role === 'answer');
+  assert.match(a.system, /Camera Placement Advisor/);
+  assert.doesNotMatch(String(a.system).split('Partly working:')[1] || '', /Camera Placement Advisor/);
 });
