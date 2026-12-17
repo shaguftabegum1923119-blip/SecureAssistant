@@ -19,8 +19,10 @@ module.exports = function register(app, core) {
   // /api/play/verify accepts). The app keeps its own copy only for when the server cannot be reached.
   // Public: no login and nothing private in it; the general rate limit of index.js applies.
   app.get('/api/play/products', (req, res) => {
-    res.set('Cache-Control', 'public, max-age=3600');
-    res.json({ success: true, ...play.catalog() });
+    // purchasesOpen: the owner can CLOSE buying in the app without an app update with the Render setting PLAY_PURCHASES_OPEN=false.
+    // It can never open buying: a build opens it only with its own switch (kPlayPurchasesOpen). The short cache keeps the switch quick.
+    res.set('Cache-Control', 'public, max-age=300');
+    res.json({ success: true, purchasesOpen: String(process.env.PLAY_PURCHASES_OPEN || '').trim().toLowerCase() !== 'false', ...play.catalog() });
   });
 
   // ---------------------------------------------------------------------------------------------

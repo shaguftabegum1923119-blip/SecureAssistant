@@ -11,7 +11,7 @@
   },
   "3": {
    "name": "Person Detection and Counting",
-   "status": "live"
+   "status": "beta"
   },
   "4": {
    "name": "Intrusion Detection",
@@ -35,7 +35,7 @@
   },
   "9": {
    "name": "Vehicle Detection",
-   "status": "live"
+   "status": "beta"
   },
   "10": {
    "name": "Crowd Detection",
@@ -67,7 +67,7 @@
   },
   "17": {
    "name": "Camera Placement Advisor",
-   "status": "beta"
+   "status": "live"
   },
   "18": {
    "name": "Live Location and Status Share",

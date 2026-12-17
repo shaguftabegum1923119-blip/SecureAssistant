@@ -356,3 +356,17 @@ test('pure rules: product ids, decisions and the signed login', () => {
   assert.equal(play.linkedToken({ linkedPurchaseToken: 'bad token!!' }), null);
   assert.equal(play.linkedToken(null), null);
 });
+
+test('product list: the owner can close buying with PLAY_PURCHASES_OPEN=false; the default is open (the app opens only with its own switch)', async () => {
+  const old = process.env.PLAY_PURCHASES_OPEN;
+  try {
+    delete process.env.PLAY_PURCHASES_OPEN;
+    assert.equal((await call('GET', '/api/play/products')).body.purchasesOpen, true);
+    process.env.PLAY_PURCHASES_OPEN = 'false';
+    const r = await call('GET', '/api/play/products');
+    assert.equal(r.body.purchasesOpen, false);
+    assert.equal(r.body.maxCameras, 20, 'the list is unchanged');
+    process.env.PLAY_PURCHASES_OPEN = 'true';
+    assert.equal((await call('GET', '/api/play/products')).body.purchasesOpen, true);
+  } finally { if (old === undefined) delete process.env.PLAY_PURCHASES_OPEN; else process.env.PLAY_PURCHASES_OPEN = old; }
+});

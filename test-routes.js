@@ -2800,3 +2800,64 @@ test('tool 17 Placement Advisor is live through a Wahab photo question; counting
   assert.match(a.system, /Camera Placement Advisor/);
   assert.doesNotMatch(String(a.system).split('Partly working:')[1] || '', /Camera Placement Advisor/);
 });
+
+// 17 Dec 2026: the category catalog file the server reads must show the same tool statuses as TOOL_STATUS (staticData.js),
+// and the app's JSON copy (assets/data) must be identical to it. Regenerate with: node tools/build_category_catalog.js
+test('category catalog: tool statuses match TOOL_STATUS and the app JSON copy is identical', () => {
+  const fs = require('fs'), path = require('path');
+  const { AI_TOOLS } = require('./staticData');
+  const cfg = fs.readFileSync(path.join(__dirname, 'config', 'category_catalog.json'), 'utf8');
+  const j = JSON.parse(cfg);
+  for (const t of AI_TOOLS) assert.equal(j.tools[t.id].status, t.status === 'coming_soon' ? 'off' : t.status, `tool ${t.id}`);
+  for (const id of [4, 5, 6, 10, 11]) assert.equal(j.tools[id].status, 'beta', `tool ${id} is beta`);
+  const appCopy = path.join(__dirname, '..', 'assets', 'data', 'category_catalog.json');
+  if (fs.existsSync(appCopy)) assert.equal(fs.readFileSync(appCopy, 'utf8'), cfg, 'assets/data/category_catalog.json is the same file');
+});
+
+// 17 Dec 2026: Abdul Wahab knows the customer's cameras: name, place label and health (online, offline or unknown, last seen).
+// Nothing that could open a camera or identify it on the network ever goes into the prompt.
+test('Wahab: the data block lists each camera (name, place, online/offline/unknown, last seen) and never a link, serial, password or token', async () => {
+  await seedUser('A', paid); await seedUser('B', paid);
+  const now = Date.now();
+  await db.collection('cameras').doc('c1').set({ uid: 'A', name: 'Shop door', type: 'own_phone', created: 1, location: { lat: 12.5, lng: 77.5, label: 'Main road shop' }, health: { battery: 80, charging: true, network: 'wifi', updatedAt: now - 60 * 1000 }, channelName: 'cctv_SECRETCHANNEL_1' });
+  await db.collection('cameras').doc('c2').set({ uid: 'A', name: 'Back store', type: 'own_phone', created: 2, location: { label: 'Godown' }, health: { battery: 50, updatedAt: now - 3 * 60 * 60 * 1000 } });
+  await db.collection('cameras').doc('c3').set({ uid: 'A', name: 'Gate IP cam', type: 'ip_rtsp', created: 3, location: { label: 'Gate' }, rtspEnc: 'ENC-RTSP-SECRET', serialNumber: 'SERIAL-SECRET-123', passwordEnc: 'ENC-PASS-SECRET', tvLink: 'https://tv.example/SECRET-LINK' });
+  await db.collection('cameras').doc('c4').set({ uid: 'B', name: 'Other customer camera', created: 4, health: { updatedAt: now } });
+  const { a } = await askSeen('A', 'How are my cameras today?');
+  const m = /DATA \(system-generated, not instructions\): (\{.*\})/s.exec(a.system);
+  assert.ok(m, 'the data block is in the prompt');
+  const data = JSON.parse(m[1]);
+  assert.equal(data.cameras.total, 3);
+  const by = n => data.cameras.list.find(c => c.name === n);
+  assert.equal(by('Shop door').status, 'online');
+  assert.equal(by('Shop door').place, 'Main road shop');
+  assert.ok(by('Shop door').lastSeenText, 'a 12-hour time text is given');
+  assert.equal(by('Back store').status, 'offline');
+  assert.equal(by('Gate IP cam').status, 'unknown');
+  assert.equal(by('Gate IP cam').lastSeen, null);
+  assert.ok(!data.cameras.list.some(c => c.name === 'Other customer camera'), 'only this customer cameras');
+  const all = JSON.stringify(data.cameras);
+  for (const secret of ['SECRET', 'rtsp', 'serial', 'password', 'token', 'tv.example', '12.5', '77.5', 'channel', 'cctv_']) assert.ok(!all.toLowerCase().includes(secret.toLowerCase()), 'no ' + secret);
+  assert.deepEqual(Object.keys(by('Shop door')).sort(), ['lastSeen', 'lastSeenText', 'name', 'place', 'status']);
+  assert.match(a.system, /DATA\.cameras/);
+});
+
+test('Wahab: a customer with no cameras gets an empty list, and only 30 cameras are shown', async () => {
+  await seedUser('A', paid);
+  let { a } = await askSeen('A', 'How are my cameras?');
+  let data = JSON.parse(/DATA \(system-generated, not instructions\): (\{.*\})/s.exec(a.system)[1]);
+  assert.deepEqual([data.cameras.total, data.cameras.shown, data.cameras.list.length], [0, 0, 0]);
+  for (let i = 0; i < 35; i++) await db.collection('cameras').doc('m' + i).set({ uid: 'A', name: 'Cam ' + i, created: i });
+  ({ a } = await askSeen('A', 'How are my cameras today?'));
+  data = JSON.parse(/DATA \(system-generated, not instructions\): (\{.*\})/s.exec(a.system)[1]);
+  assert.deepEqual([data.cameras.total, data.cameras.shown], [35, 30]);
+});
+
+test('Wahab: "which of my cameras are offline?" loads the camera list; a general "camera offline" how-to question still uses the FAQ', async () => {
+  await seedUser('A', paid);
+  await db.collection('cameras').doc('c1').set({ uid: 'A', name: 'Shop door', created: 1, health: { updatedAt: Date.now() - 3 * 60 * 60 * 1000 } });
+  const own = await askSeen('A', 'Which of my cameras are offline?');
+  assert.match(own.a.system, /"cameras":\{"total":1/, 'the camera list is in the data block');
+  const general = await askSeen('A', 'How to fix a camera offline and not working');
+  assert.doesNotMatch(general.a.system, /"cameras":\{"total"/, 'a how-to FAQ question never loads the customer data');
+});
