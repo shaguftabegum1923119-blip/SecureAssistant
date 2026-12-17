@@ -14,7 +14,7 @@ const core = require('./core');
 const fixture = path.join(__dirname, '..', 'test', 'fixtures', 'plan_prices.json');
 const TABLE = fs.existsSync(fixture)
   ? JSON.parse(fs.readFileSync(fixture, 'utf8')).monthly
-  : { 1: 99, 2: 198, 3: 255, 4: 340, 5: 420, 6: 420, 7: 490, 8: 560, 9: 600, 10: 600, 11: 660, 12: 720, 13: 780, 14: 840, 15: 900, 16: 960, 17: 1020, 18: 1080, 19: 1140, 20: 1200 };
+  : { 1: 99, 2: 198, 3: 255, 4: 340, 5: 425, 6: 420, 7: 490, 8: 560, 9: 630, 10: 600, 11: 660, 12: 720, 13: 780, 14: 840, 15: 900, 16: 960, 17: 1020, 18: 1080, 19: 1140, 20: 1200 };
 
 test('monthly totals match the shared price table (same as the app)', () => {
   for (const [n, total] of Object.entries(TABLE)) {
@@ -23,22 +23,27 @@ test('monthly totals match the shared price table (same as the app)', () => {
   }
 });
 
-test('adding a camera never lowers the total (1 to 1000)', () => {
-  for (let n = 1; n < 1000; n++) {
-    assert.ok(core.planTotal(n + 1) >= core.planTotal(n), `${n + 1} cameras cost less than ${n}`);
-  }
-  assert.equal(core.planTotal(5), 420);
-  assert.equal(core.planTotal(9), 600);
+test('the total is cameras x the tier rate; it can go down at a tier (owner decision 17 Dec 2026)', () => {
+  for (let n = 1; n <= 1000; n++) assert.equal(core.planTotal(n), n * core.calcRate(n), `${n} cameras`);
+  assert.equal(core.planTotal(5), 425);
+  assert.equal(core.planTotal(6), 420);
+  assert.ok(core.planTotal(6) < core.planTotal(5), 'intentional: 6 cameras cost less than 5');
+  assert.equal(core.planTotal(9), 630);
+  assert.equal(core.planTotal(10), 600);
+  assert.equal(core.getPrice(5, 'monthly').payable, 425);
+  assert.equal(core.getPrice(6, 'monthly').payable, 420);
+  assert.equal(core.getPrice(5, 'yearly').payable, 425 * 11);
+  assert.equal(core.getPrice(6, 'yearly').payable, 420 * 11);
 });
 
 test('yearly = 11 months; per-camera price = total / cameras; tier rate kept', () => {
   const p = core.getPrice(9, 'yearly');
-  assert.equal(p.yearly, 600 * 11);
-  assert.equal(p.payable, 6600);
+  assert.equal(p.yearly, 630 * 11);
+  assert.equal(p.payable, 6930);
   assert.equal(p.days, 365);
-  assert.equal(p.perCamera, 66.67);
+  assert.equal(p.perCamera, 70);
   assert.equal(p.tierRate, 70);
-  assert.equal(core.getPrice(5).perCamera, 84);
+  assert.equal(core.getPrice(5).perCamera, 85);
   assert.equal(core.getPrice(1).perCamera, 99);
 });
 
@@ -50,8 +55,8 @@ test('bad counts are clamped to 1..1000 (no negative or huge orders)', () => {
   assert.equal(core.getPrice(5000).monthly, 60000);
 });
 
-test('the rule can be switched off in one place (revert switch exists)', () => {
-  assert.equal(core.PRICE_NEVER_DROPS, true);
+test('the old never-lowers rule is OFF (owner decision 17 Dec 2026); the revert switch still exists in one place', () => {
+  assert.equal(core.PRICE_NEVER_DROPS, false);
   const src = fs.readFileSync(path.join(__dirname, 'core.js'), 'utf8');
-  assert.match(src, /const PRICE_NEVER_DROPS = true;/);
+  assert.match(src, /const PRICE_NEVER_DROPS = false;/);
 });

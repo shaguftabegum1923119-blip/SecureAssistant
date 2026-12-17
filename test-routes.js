@@ -885,7 +885,7 @@ const SUPPORT_15 = [
   ['Chor ghus gaya hai dukaan mein, kya karun?', [/NOT an emergency service/, /call 112/]],
   ['Can I pay on your website?', [/paid only through Google Play/, /Never give or mention a website, a web payment link, Razorpay or a UPI ID/]],
   ['The plan page says Coming soon. How do I pay?', [/payments are not open yet/]],
-  ['How much for 5 cameras a month?', [/5 cameras cost Rs 420/]],
+  ['How much for 5 cameras a month?', [/5 cameras cost Rs 425 and 6 cameras Rs 420/]],
   ['Why does my storage show 0 GB?', [/free 5 GB comes after a phone number is verified/, /Settings > Phone number > Verify/]],
   ['I want a refund', [/Approvals tab/, /Never promise a refund/]],
   ['How do I delete my account?', [/Team and profile > Delete my account/]],
@@ -2860,4 +2860,74 @@ test('Wahab: "which of my cameras are offline?" loads the camera list; a general
   assert.match(own.a.system, /"cameras":\{"total":1/, 'the camera list is in the data block');
   const general = await askSeen('A', 'How to fix a camera offline and not working');
   assert.doesNotMatch(general.a.system, /"cameras":\{"total"/, 'a how-to FAQ question never loads the customer data');
+});
+
+// ---------- Tester plan (17 Dec 2026): emails from the environment, no payment, 4 cameras, ends on a date ----------
+const withTester = async (env, fn) => {
+  const old = { e: process.env.TESTER_PLAN_EMAILS, u: process.env.TESTER_PLAN_UNTIL };
+  const set = (k, v) => { if (v === undefined) delete process.env[k]; else process.env[k] = v; };
+  set('TESTER_PLAN_EMAILS', env.emails); set('TESTER_PLAN_UNTIL', env.until);
+  try { await fn(); } finally { set('TESTER_PLAN_EMAILS', old.e); set('TESTER_PLAN_UNTIL', old.u); }
+};
+const FUTURE = new Date(Date.now() + 30 * DAY).toISOString().slice(0, 10);
+const PAST = new Date(Date.now() - 3 * DAY).toISOString().slice(0, 10);
+const addPhoneCam = (uid, n) => call('POST', '/api/cameras/add', { headers: tok(uid), body: { type: 'own_phone', name: 'Cam ' + n } });
+
+test('tester plan: an email in the list gets paid access (Wahab/live gate, analytics, 4 cameras) without payment; case does not matter', async () => {
+  await withTester({ emails: ' Tester.One@Example.com , other@example.com', until: FUTURE }, async () => {
+    await seedUser('T1', { email: 'TESTER.one@example.COM' });
+    assert.equal((await call('GET', '/api/analytics/summary', { headers: tok('T1') })).status, 200, 'requirePro lets the tester in');
+    const core = require('./core');
+    assert.equal(core.planActive({ email: 'tester.one@example.com' }), true);
+    const guard = require('./aiGuard');
+    assert.equal(guard.planActive({ email: 'tester.one@example.com' }, Date.now()), true);
+    // the AI allowance follows the normal rule: 1 camera = Rs 25
+    const lim = guard.limits({});
+    const st = guard.allowanceState({ u: { email: 'tester.one@example.com' }, now: Date.now(), getPrice: core.getPrice, lim, spent: {} });
+    assert.equal(st.applies, true);
+    assert.ok(Math.abs(st.poolUsd - 25 / lim.usdInr) < 1e-9);
+    for (let i = 1; i <= 4; i++) assert.equal((await addPhoneCam('T1', i)).status, 200, 'camera ' + i);
+    const fifth = await addPhoneCam('T1', 5);
+    assert.equal(fifth.status, 403);
+    assert.match(fifth.body.error || fifth.body.message || JSON.stringify(fifth.body), /Camera limit 4/);
+  });
+});
+
+test('tester plan: an email that is not in the list, or a missing list, changes nothing', async () => {
+  await withTester({ emails: 'tester.one@example.com', until: FUTURE }, async () => {
+    await seedUser('N1', { email: 'someone.else@example.com' });
+    assert.equal((await call('GET', '/api/analytics/summary', { headers: tok('N1') })).status, 403);
+    assert.equal((await addPhoneCam('N1', 1)).status, 200);
+    assert.equal((await addPhoneCam('N1', 2)).status, 403, 'one camera, as before');
+    assert.equal(require('./core').planActive({ email: '' }), false);
+    assert.equal(require('./core').planActive({}), false);
+    assert.equal(require('./core').planActive({ ...paid, email: 'someone.else@example.com' }), true, 'a paying customer is unchanged');
+  });
+  await withTester({ emails: undefined, until: FUTURE }, async () => {
+    assert.equal(require('./core').planActive({ email: 'tester.one@example.com' }), false);
+  });
+});
+
+test('tester plan: after TESTER_PLAN_UNTIL (or with no valid date) the tester plan is off', async () => {
+  await withTester({ emails: 'tester.one@example.com', until: PAST }, async () => {
+    await seedUser('T1', { email: 'tester.one@example.com' });
+    assert.equal((await call('GET', '/api/analytics/summary', { headers: tok('T1') })).status, 403);
+    assert.equal(require('./core').planActive({ email: 'tester.one@example.com' }), false);
+  });
+  for (const until of [undefined, '', 'soon']) {
+    await withTester({ emails: 'tester.one@example.com', until }, async () => {
+      assert.equal(require('./core').planActive({ email: 'tester.one@example.com' }), false, 'no valid date = off: ' + until);
+    });
+  }
+  // the whole last day still counts
+  const { isTesterEmail } = require('./testerPlan');
+  const day = { TESTER_PLAN_EMAILS: 'a@b.co', TESTER_PLAN_UNTIL: '2027-01-31' };
+  assert.equal(isTesterEmail('a@b.co', Date.UTC(2027, 0, 31, 23, 59), day), true);
+  assert.equal(isTesterEmail('a@b.co', Date.UTC(2027, 1, 1, 0, 0), day), false);
+});
+
+test('tester plan: the code has no email list and the module logs nothing', () => {
+  const src = require('fs').readFileSync(require('path').join(__dirname, 'testerPlan.js'), 'utf8');
+  assert.doesNotMatch(src, /console\.|log\./);
+  assert.doesNotMatch(src, /@[a-z0-9-]+\.[a-z]{2,}/i.source ? /[a-z0-9._-]+@[a-z0-9-]+\.[a-z]{2,}/i : /x/);
 });

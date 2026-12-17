@@ -9,6 +9,7 @@ module.exports = function register(app, core) {
     NOTIFY_TYPES, EMERGENCY_TYPES, alertCode, notifyOf, pushWord, recentDocs
   } = core;
   const FormData = require('form-data');
+  const { isTesterDoc, TESTER_MAX_CAMERAS } = require('./testerPlan');
   const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
   async function callPythonAI(fileBuffer, fileName, uid, categoryId) {
@@ -46,7 +47,8 @@ module.exports = function register(app, core) {
     const type = b.type || 'qr_scan';
     if (!CAMERA_TYPES.includes(type)) throw httpError(400, 'Invalid camera method');
     const u = (await db.collection('users').doc(req.user.uid).get()).data() || {};
-    const limit = u.cameraCount || u.cameraCountDeclared || 1;
+    // A tester (testerPlan.js) with no paid plan gets at most TESTER_MAX_CAMERAS cameras.
+    const limit = u.cameraCount || (isTesterDoc(u) ? TESTER_MAX_CAMERAS : (u.cameraCountDeclared || 1));
     const existing = await db.collection('cameras').where('uid', '==', req.user.uid).get();
     if (existing.size >= limit) throw httpError(403, `Camera limit ${limit} reached`);
     const wt = getTime(b.timezone);

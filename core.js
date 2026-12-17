@@ -18,6 +18,7 @@ const path = require('path');
 const fetch = (...args) => import('node-fetch').then(({ default: f }) => f(...args));
 const { LANGUAGES, COUNTRY_CODES, AGENTS, CATEGORIES, AI_TOOLS, LIVE_TOOL_NAMES, BETA_TOOL_NAMES, COMING_SOON_NAMES, CAMERA_METHODS, emergencyFor, STORAGE_PLANS } = require('./staticData');
 const b2 = require('./b2Storage');
+const testerPlan = require('./testerPlan');
 const retention = require('./retention');
 const aiRules = require('./aiRules');
 const aiRouter = require('./aiRouter');
@@ -62,11 +63,12 @@ function safeCompare(a, b) {
 
 // Price rule. Tier rate per camera per month: 1-2 Rs 99, 3-5 Rs 85, 6-9 Rs 70, 10+ Rs 60. Yearly = 11 months (1 month free).
 function calcRate(c) { if (c <= 2) return 99; if (c <= 5) return 85; if (c <= 9) return 70; return 60; }
-// Owner's decision 5 Dec 2026: adding a camera must never lower the monthly total.
-// planTotal(n) = the lowest of rate(m) x m for every m >= n (so 5 cameras = Rs 420, 9 cameras = Rs 600).
-// TO REVERT to the plain rule (n x rate(n)), set PRICE_NEVER_DROPS = false. The same rule is in the app
-// (lib/core/billing.dart planMonthlyTotal) and both are tested against test/fixtures/plan_prices.json.
-const PRICE_NEVER_DROPS = true;
+// Owner's decision 17 Dec 2026 (docs/OWNER_DECISIONS.md A): the monthly total is cameras x the per-camera rate of the tier,
+// so it CAN go down when a customer crosses a tier (5 cameras = Rs 425, 6 cameras = Rs 420). This is intentional, do not "fix" it.
+// (It replaces the owner's rule of 5 Dec 2026, "adding a camera never lowers the total", which gave 5 cameras = Rs 420 and 9 = Rs 600.)
+// Setting PRICE_NEVER_DROPS = true brings the old rule back. The same rule is in the app (lib/core/billing.dart
+// planMonthlyTotal) and both are tested against test/fixtures/plan_prices.json.
+const PRICE_NEVER_DROPS = false;
 function planTotal(count) {
   const plain = c => c * calcRate(c);
   if (!PRICE_NEVER_DROPS) return plain(count);
@@ -359,7 +361,7 @@ const auth = wrap(async (req, res, next) => {
 
 const requirePro = wrap(async (req, res, next) => {
   const u = (await db.collection('users').doc(req.user.uid).get()).data() || {};
-  if (!u.isPro || (u.planExpiry && u.planExpiry < Date.now())) throw httpError(403, 'Active subscription required');
+  if (!planActive(u)) throw httpError(403, 'Active subscription required');
   req.userDoc = u;
   next();
 });
@@ -592,7 +594,8 @@ async function createAlert(uid, u, { cameraId, alertType, message, snapshot }) {
   return alertData;
 }
 
-const planActive = u => !!(u && u.isPro && (!u.planExpiry || u.planExpiry > Date.now()));
+// A tester (email in TESTER_PLAN_EMAILS, before TESTER_PLAN_UNTIL) counts as a paid plan. See testerPlan.js.
+const planActive = u => !!(u && ((u.isPro && (!u.planExpiry || u.planExpiry > Date.now())) || testerPlan.isTesterDoc(u)));
 
 // Delete every doc of a user in a collection (batches of 300). Optional onDoc(data) runs before each delete.
 async function deleteWhere(col, field, uid, onDoc) {

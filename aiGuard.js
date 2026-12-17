@@ -1,12 +1,13 @@
 'use strict';
 // Cost guard rules (pure functions, no database, no network). Values come from config/ai_pricing.json (env names can
-// override: AI_DAILY_BUDGET_USD, AI_MONTHLY_BUDGET_USD, AI_POOL_MONTHLY_SHARE, AI_POOL_WEEKLY_SHARE, AI_USD_INR,
+// override: AI_DAILY_BUDGET_USD, AI_MONTHLY_BUDGET_USD, AI_POOL_WEEKLY_SHARE, AI_USD_INR,
 // AI_SEARCH_MONTHLY_LIMIT, AI_SEARCH_DAILY_LIMIT).
 //
 // Owner plan, 8 Dec 2026: there is NO limit on the number of questions and no separate Sonnet count. A customer has one
 // monthly pool of AI cost (about a quarter of the plan price) that Claude, Gemini and search all spend from, and a
 // weekly slice of that pool. The cost of each answer comes from the real token counts and config/ai_pricing.json.
 const { cfg, estimateCostUsd } = require('./aiPricing');
+const { isTesterDoc } = require('./testerPlan');
 
 const numOrNull = v => { if (v === undefined || v === null || v === '') return null; const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : null; };
 const pick = (envName, cfgValue, env) => { const e = numOrNull(env[envName]); return e != null ? e : numOrNull(cfgValue); };
@@ -15,7 +16,9 @@ function limits(env = process.env) {
   return {
     dailyBudgetUsd: pick('AI_DAILY_BUDGET_USD', cfg.budgets.dailyUsd, env),
     monthlyBudgetUsd: pick('AI_MONTHLY_BUDGET_USD', cfg.budgets.monthlyUsd, env),
-    monthlyShare: pick('AI_POOL_MONTHLY_SHARE', cfg.limits.monthlyShare, env),
+    allowanceBaseRupees: numOrNull(cfg.limits.allowanceBaseRupees) ?? 25,
+    allowanceExtraCameraRupees: numOrNull(cfg.limits.allowanceExtraCameraRupees) ?? 3,
+    allowanceBaseCameras: numOrNull(cfg.limits.allowanceBaseCameras) ?? 2,
     weeklyShare: pick('AI_POOL_WEEKLY_SHARE', cfg.limits.weeklyShare, env),
     usdInr: pick('AI_USD_INR', cfg.usdInr, env) || 95,
     searchMonthly: pick('AI_SEARCH_MONTHLY_LIMIT', cfg.search.gemini.monthlyLimit, env),
@@ -41,7 +44,7 @@ function budgetState(spend, lim) {
 }
 
 // ---------- the customer's allowance (a pool of AI cost) ----------
-const planActive = (u, now) => !!(u && u.isPro && (!u.planExpiry || u.planExpiry > now));
+const planActive = (u, now) => !!(u && ((u.isPro && (!u.planExpiry || u.planExpiry > now)) || isTesterDoc(u, now)));
 
 // Price of the customer's plan for 30 days in rupees (yearly plans are turned into their 30-day price).
 function planPriceFor30Days(u, getPrice) {
@@ -49,10 +52,18 @@ function planPriceFor30Days(u, getPrice) {
   return (p.payable / (p.days || 30)) * 30;
 }
 
+// The monthly pool in rupees (owner decision 17 Dec 2026): a base amount for 1-2 cameras plus a fixed amount for each camera
+// from the third on (3 cameras = 28, 5 = 34, 10 = 49). It does not depend on the plan price, so a price change or a tier
+// change never changes the pool. The constants live in config/ai_pricing.json (limits.allowance*).
+function monthlyPoolRupees(cameraCount, lim) {
+  const n = Math.max(1, Math.floor(Number(cameraCount) || 1));
+  return lim.allowanceBaseRupees + lim.allowanceExtraCameraRupees * Math.max(0, n - lim.allowanceBaseCameras);
+}
+
 // The monthly pool in US dollars. null = no plan (the paid pool does not apply).
 function monthlyPoolUsd(u, now, getPrice, lim) {
   if (!planActive(u, now)) return null;
-  return (planPriceFor30Days(u, getPrice) * lim.monthlyShare) / lim.usdInr;
+  return monthlyPoolRupees(u.cameraCount, lim) / lim.usdInr;
 }
 
 // Start of the next UTC week (Monday 00:00) and of the next UTC month, as ISO dates (for the "resets on" message).
@@ -128,6 +139,6 @@ const allowanceReply = (period, resetsOn) =>
   `You have used your assistant allowance for this ${period}. It starts again on ${resetsOn}. For payment or login trouble you can still send a support ticket.`;
 
 module.exports = {
-  limits, budgetState, planActive, planPriceFor30Days, monthlyPoolUsd, allowanceState, minAnswerUsd, searchState, paidSearches,
+  limits, budgetState, planActive, planPriceFor30Days, monthlyPoolRupees, monthlyPoolUsd, allowanceState, minAnswerUsd, searchState, paidSearches,
   nextWeekStart, nextMonthStart, weekKey, trimHistory, trimToSentence, allowanceReply, TRY_LATER_REPLY, NO_LIVE_NOTE
 };

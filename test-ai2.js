@@ -101,7 +101,7 @@ test('guard: there are no per-user question or Sonnet limits any more (owner pla
   const lim = Guard.limits({});
   for (const k of ['userMonthlyQuestions', 'userSonnetPerDay', 'userSonnetPerMonth']) assert.equal(k in lim, false, k);
   assert.equal(Guard.userState, undefined);
-  assert.equal(lim.monthlyShare, 0.25);
+  assert.equal('monthlyShare' in lim, false);
   assert.equal(lim.weeklyShare, 0.4);
   assert.equal(lim.usdInr, 95);
   assert.equal(lim.maxOutputTokens, 250, 'short answers by default');
@@ -134,18 +134,26 @@ const getPrice = (count, billingType) => {
 const NOW = Date.UTC(2026, 11, 8, 12); // Tuesday 8 December 2026
 const PLAN = { isPro: true, planExpiry: NOW + 1e9, cameraCount: 1, billingType: 'monthly' };
 
-test('allowance: the monthly pool is 25 percent of the 30-day plan price; the week slice is 40 percent of it', () => {
+test('allowance: the monthly pool is Rs 25 for 1-2 cameras plus Rs 3 for each camera from the third; the week slice is 40 percent of it', () => {
   const lim = Guard.limits({});
+  assert.deepEqual([lim.allowanceBaseRupees, lim.allowanceExtraCameraRupees, lim.allowanceBaseCameras], [25, 3, 2]);
+  const want = { 1: 25, 2: 25, 3: 28, 4: 31, 5: 34, 10: 49 };
+  for (const [n, rs] of Object.entries(want)) {
+    assert.equal(Guard.monthlyPoolRupees(Number(n), lim), rs, n + ' cameras');
+    close(Guard.monthlyPoolUsd({ ...PLAN, cameraCount: Number(n) }, NOW, getPrice, lim), rs / 95);
+  }
   const pool = Guard.monthlyPoolUsd(PLAN, NOW, getPrice, lim);
-  close(pool, 99 * 0.25 / 95);
   close(Guard.allowanceState({ u: PLAN, now: NOW, getPrice, lim, spent: { weekUsd: 0, monthUsd: 0 } }).weekPoolUsd, pool * 0.4);
-  // a yearly plan is turned into its 30-day price (11 months paid for 12)
+  // the pool does not depend on the plan price or on monthly / yearly billing
+  close(Guard.monthlyPoolUsd({ ...PLAN, billingType: 'yearly' }, NOW, getPrice, lim), pool);
+  // the 30-day price of a yearly plan is still computed (11 months paid for 12)
   close(Guard.planPriceFor30Days({ ...PLAN, billingType: 'yearly' }, getPrice), 99 * 11 / 365 * 30);
-  // a bigger plan has a bigger pool
-  assert.ok(Guard.monthlyPoolUsd({ ...PLAN, cameraCount: 10 }, NOW, getPrice, lim) > pool * 5);
-  // the owner can change the shares and the rate
-  const lim2 = Guard.limits({ AI_POOL_MONTHLY_SHARE: '0.5', AI_POOL_WEEKLY_SHARE: '0.5', AI_USD_INR: '100' });
-  close(Guard.monthlyPoolUsd(PLAN, NOW, getPrice, lim2), 99 * 0.5 / 100);
+  // a missing or odd camera count counts as 1 camera; no plan = no pool
+  assert.equal(Guard.monthlyPoolRupees(undefined, lim), 25);
+  assert.equal(Guard.monthlyPoolRupees(0, lim), 25);
+  assert.equal(Guard.monthlyPoolUsd({}, NOW, getPrice, lim), null);
+  // the owner can still change the rate
+  close(Guard.monthlyPoolUsd(PLAN, NOW, getPrice, Guard.limits({ AI_USD_INR: '100' })), 25 / 100);
 });
 
 test('allowance: blocked for the week first, then for the month; reset dates are Monday and the 1st; no plan = the pool does not apply', () => {
